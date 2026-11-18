@@ -1,20 +1,40 @@
+# --- editor / OS ---
 node_modules/
 .DS_Store
 Thumbs.db
 *.log
 .vscode/
 .idea/
-.env
+*.iml
 
-# Agent/plugin scratch space: not part of this app, and the user asked for no plugin
-# content in the repository. (`.specify/` is deliberately not here — the Spec Kit
-# scripts and constitution are part of the project workflow.)
+# AppleDouble companions: this checkout lives on an external volume, where macOS
+# writes "._name" beside any file it copies or opens.
+._*
+
+# --- local config and secrets ---
+.env*
+!.env.example
+
+# --- agent/plugin scratch space ---
+# Not part of this app. (`.specify/` is deliberately not here — the Spec Kit
+# scripts and constitution are part of the project workflow, and that directory
+# carries its own ignore file for machine-local state.)
 .agents/
 .opencode/
 
-# Tauri & Rust build output
+# --- Tauri & Rust build output ---
 src-tauri/target/
 src-tauri/gen/
 dist-tauri/
 dist/
 .local/
+
+# --- git worktrees (`git worktree` and the agent tools both create these) ---
+.worktrees/
+
+# --- nix (`nix build` drops a `result` symlink in the working directory) ---
+result
+result-*
+.direnv/
+
+# `android/` keeps its own ignore file: gradle outputs, keystores, local.properties.
