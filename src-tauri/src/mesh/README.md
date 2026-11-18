@@ -13,30 +13,39 @@ Sockets, session state, input capture and injection are already Rust (`network.r
 `kvm.rs`). The webview only renders; it cannot see a session, and sending every pointer event
 through it would add latency to the thing the product is named for.
 
-The JavaScript core is still vendored at `ui/shared/mesh.js`, `clipsync.js`, `kvm-edges.js` and
-`layout.js`, and its suites still run in `npm test`. **It is the executable specification.** If the
-Rust and the JavaScript disagree, the Rust is wrong — unless the difference is recorded here as a
-deliberate divergence with a reason.
+The Rust is now the only implementation in this repository. The reference's JavaScript core
+(`shared/mesh.js`, `clipsync.js`, `kvm-edges.js`, `layout.js` and their suites) used to be vendored
+here as a second copy and is not any more: it is an Electron module tree that this app cannot load,
+and keeping it meant two implementations of one protocol, each free to drift from the other while
+`npm test` stayed green. The authority is the reference checkout itself
+(`TwinDesk/` at `88430cb6`), which is what a divergence below is compared against; the conformance
+tests are the Rust ones (`cargo test`, `mesh::tests`), next to the code they describe.
 
 ## Module map
 
-| Rust module | Reference | Suites the port must satisfy |
-|---|---|---|
-| `mod.rs` | `protocol.js` constants (`MAX_DEVICES`, `POOL_SEEN_LIMIT`, `POOL_MAX_HOPS`, `SIDES`, `KVM_TAKE_TIMEOUT_MS`) | `shared/test/mesh-registry.js` (the documented numbers) |
-| `session.rs` | `shared/mesh.js` — `Mesh` registry, `addPeer`/`removePeer`/`peers`; `mac/mesh/kvm.js` — `partner`, `peerRoute`, `mode` | `mesh-registry.js`, `mesh-chain.js` |
-| `edges.rs` | `shared/kvm-edges.js` — all of it | `kvm-edges.js` |
-| `pool.rs` | `shared/mesh.js` — `Pool` (`publish`, `receive`, seen set, relay) | `mesh-pool.js` |
-| `roster.rs` | `shared/mesh.js` — `Roster`, `Mesh.rosterMessage`, `Mesh.known` | `mesh-roster.js` |
-| `clip.rs` | `shared/clipsync.js` — `Clock`, `compare`, `Latest` | `clipsync.js`, `clipimage.js` |
-| `chain.rs` | `mac/mesh/kvm.js` — `_armReturn`/`_onReturn` (the driven device noticing its pointer left the screen) | `mesh-chain.js` |
+The **Reference** column names files in the reference checkout (`TwinDesk/` at `88430cb6`) — they
+are not in this repository. The **Tests** column names the Rust tests here that pin the ported
+behaviour.
 
-`ui/shared/layout.js` (the shared super-grid) is not ported in this slice. Edge assignment uses
-`edges.rs` only; the monitor-level map is a later slice, and `edges` is stored separately from any
-future monitor geometry so it is not blocked.
+| Rust module | Reference (in `TwinDesk/`) | Tests here |
+|---|---|---|
+| `mod.rs` | `shared/protocol.js` constants (`MAX_DEVICES`, `POOL_SEEN_LIMIT`, `POOL_MAX_HOPS`, `SIDES`, `KVM_TAKE_TIMEOUT_MS`) | `mod.rs` — the documented numbers are asserted against the wire values |
+| `session.rs` | `shared/mesh.js` — `Mesh` registry, `addPeer`/`removePeer`/`peers`; `mac/mesh/kvm.js` — `partner`, `peerRoute`, `mode` | `session.rs` — registry and route tests |
+| `edges.rs` | `shared/kvm-edges.js` — all of it | `edges.rs` — edge assignment |
+| `pool.rs` | `shared/mesh.js` — `Pool` (`publish`, `receive`, seen set, relay) | `pool.rs` — publish/receive/relay and the hop limit |
+| `roster.rs` | `shared/mesh.js` — `Roster`, `Mesh.rosterMessage`, `Mesh.known` | `roster.rs` — roster merge |
+| `clip.rs` | `shared/clipsync.js` — `Clock`, `compare`, `Latest` | `clip.rs` — clock comparison and latest-wins |
+| `chain.rs` | `mac/mesh/kvm.js` — `_armReturn`/`_onReturn` (the driven device noticing its pointer left the screen) | `chain.rs` — the unwind |
+
+`TwinDesk/ui/shared/layout.js` (the shared super-grid) is not ported in this slice. Edge assignment
+uses `edges.rs` only; the monitor-level map is a later slice, and `edges` is stored separately from
+any future monitor geometry so it is not blocked.
 
 ## Deliberate divergences from the reference wire
 
-Recorded because a reader comparing the two will find them, and they are choices, not drift.
+Recorded because a reader comparing the two will find them, and they are choices, not drift. The
+**Reference** column quotes the reference checkout (`TwinDesk/` at `88430cb6`); none of those paths
+exist here.
 
 | Reference | Here | Why |
 |---|---|---|
@@ -72,7 +81,7 @@ Recorded because a reader comparing the two will find them, and they are choices
 
 ## Reading order for a change
 
-1. `specs/001-multi-device-mesh/spec.md` — what the person must be able to do (FR-001…FR-024).
-2. `specs/001-multi-device-mesh/contracts/wire.md` — the only thing that may go on the wire.
-3. `docs/mesh.md` — the reference's own design notes.
+1. `../specs/001-multi-device-mesh/spec.md` — what the person must be able to do (FR-001…FR-024).
+2. `../specs/001-multi-device-mesh/contracts/wire.md` — the only thing that may go on the wire.
+3. `../docs/mesh.md` — the reference's own design notes.
 4. The reference module listed above, then its test, then the Rust.

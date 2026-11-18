@@ -348,7 +348,7 @@
     } catch (e) { /* not kept: it comes back next time */ }
   }
 
-  function create(id, { color, keep = false, onDismiss }) {
+  function create(id, { color, icon, keep = false, onDismiss }) {
     const el = document.createElement('div');
     el.className = 'feature-art is-compact';
     el.hidden = true;
@@ -385,6 +385,7 @@
       const swatch = document.createElement('span'); // the bar's: the tab's icon colour
       swatch.className = 'fa-swatch';
       swatch.setAttribute('aria-hidden', 'true');
+      if (icon && window.UI && UI.icon) swatch.append(UI.icon(icon)); // …and its glyph
       const h = document.createElement('h2');
       h.textContent = head;
       const p = document.createElement('p');

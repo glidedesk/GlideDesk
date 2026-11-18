@@ -1,6 +1,6 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // Tests for MeshLeaf: a phone as a leaf of a multi-device desk. It answers a handover, can take
-// control back, and never relays a crossing onward (specs/001-multi-device-mesh, FR-015, FR-017,
+// control back, and never relays a crossing onward (../specs/001-multi-device-mesh, FR-015, FR-017,
 // FR-018). Run with: ./gradlew test
 package com.glidedesk.android
 

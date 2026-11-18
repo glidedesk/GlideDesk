@@ -173,7 +173,7 @@ mod tests {
             app_name: Some("WhatsApp".to_string()),
             group: Some(false),
             reply: Some(true),
-            items: Some(items),
+            items: Some(serde_json::to_value(&items).expect("chat items serialize")),
             ..Default::default()
         };
 
@@ -187,7 +187,8 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize chat wire message");
         assert_eq!(deserialized.t, "chat.conv");
         assert_eq!(deserialized.app.as_deref(), Some("com.whatsapp"));
-        let items = deserialized.items.expect("items present");
+        let items: Vec<ChatItem> = serde_json::from_value(deserialized.items.clone().expect("items present"))
+            .expect("chat items parse back");
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].text, "Hi there");
         assert!(items[1].me);

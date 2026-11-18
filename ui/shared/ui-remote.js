@@ -1,7 +1,8 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // Remote tab (Mac, PC and Linux; with a phone): the phone's Remote page — a touchpad and keyboard,
 // or a gamepad whose buttons press keys — moves this computer's pointer, clicks, scrolls and types
-// (shared/phone-remote.js). Its switch at the top lets it, on until turned off; it's taken only
+// (`remote.mm`/`remote.kd`/…, handled in `src-tauri/src/network.rs`; the reference implementation was
+// `TwinDesk/ui/shared/phone-remote.js`). Its switch at the top lets it, on until turned off; it's taken only
 // while this computer's own mouse is at home (not on the phone or another computer: Cursor).
 // Real gamepad: the gamepad page as a real controller here (an Xbox 360 controller on Windows, a
 // uinput gamepad on Linux), its driver installed the first time it's turned on; the Mac says why

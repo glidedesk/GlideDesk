@@ -27,7 +27,10 @@ UI.tab({
     let cwd = '';
     let items = []; // {name, dir, size, at, n}
     let hidden = false;
-    let asking = '';
+    // The folder being asked for, or `null` when nothing is outstanding. It cannot be `''`:
+    // the storage root *is* `''`, so "no answer yet" and "the root" were the same value and an
+    // empty folder at the root said "Loading…" forever.
+    let asking = null;
     const chosen = new Set(); // names in cwd
     let confirmDelete = false;
     let renaming = ''; // the name being renamed
@@ -40,7 +43,26 @@ UI.tab({
     const hiddenBtn = UI.button('Hidden', () => { hidden = !hidden; hiddenBtn.classList.toggle('on', hidden); open(cwd); }, 'small');
     hiddenBtn.title = 'Show files whose names start with a dot';
     const mkdirBtn = UI.button('New Folder', () => { newRow.hidden = false; newName.value = 'New Folder'; newName.select(); newName.focus(); }, 'small');
-    const uploadBtn = UI.button('Upload…', () => api.hub({ do: 'upload', path: cwd }), 'small primary');
+    // Upload and a drop on the page are one action: both offer the files into the folder that is
+    // open, both show the same progress row with the same Cancel, and both say the reason when
+    // the folder cannot take them (it was deleted on the phone, or the batch was refused).
+    function upload(paths) {
+      const ask = paths && paths.length
+        ? api.hub({ do: 'upload', path: cwd, paths })
+        : api.hub({ do: 'upload', path: cwd }); // no list: the backend's picker chooses
+      if (paths && paths.length) {
+        status.classList.remove('bad');
+        status.textContent = `Sending ${paths.length === 1 ? 'a file' : `${paths.length} items`} to ${cwd || 'Storage'}…`;
+      }
+      ask.then(() => {
+        // The pipeline states its own progress and result through `state.files`; nothing to say
+        // here. A cancelled picker resolves without sending anything.
+      }, (e) => {
+        status.textContent = String((e && e.message) || e || 'That didn’t work');
+        status.classList.add('bad');
+      });
+    }
+    const uploadBtn = UI.button('Upload…', () => upload([]), 'small primary');
     const bar = el('div', { class: 'hub-media-bar' }, [upBtn, crumbs, el('span', { class: 'hub-grow' }), hiddenBtn, refreshBtn, mkdirBtn, uploadBtn]);
 
     // What's chosen: Save, Rename (one), Delete (asks once more).
@@ -66,7 +88,22 @@ UI.tab({
     const list = el('div', { class: 'hub-list hub-fs-list' });
     const status = el('div', { class: 'hint hub-fs-status' });
     const listCard = UI.card('', [list]);
-    const wrap = el('div', { class: 'hub-fs' }, [bar, selBar, newRow, listCard, status]);
+    // Save and Upload show one row while they run: the byte count the pipeline states, and one
+    // button that stops it. The numbers are `state.files`' row with `peer: 'phone'`
+    // (`phone/filein.rs`, `phone/fileout.rs` → `state.rs`), the same row the Files page shows, so
+    // this page never counts bytes a second time.
+    const progBar = el('div', { class: 'bar' }, [el('span')]);
+    const progRow = UI.row('', '', []);
+    progRow.querySelector('.text').append(progBar);
+    let shown = null; // the batch the progress row is about
+    const progCancel = UI.button('Cancel', () => {
+      if (!shown) return;
+      progRow.setHint('Cancelling…');
+      api.cancelPhoneTransfer(shown).catch((e) => progRow.setHint(String((e && e.message) || e)));
+    }, 'small');
+    progRow.querySelector('.controls').append(progCancel);
+    const progress = el('div', { class: 'hub-fs-progress', hidden: true }, [progRow]);
+    const wrap = el('div', { class: 'hub-fs' }, [bar, selBar, newRow, progress, listCard, status]);
     // Shared folders, both ways (not behind the switch above: they need no All files access here).
     const fm = navigator.platform.startsWith('Mac') ? 'Finder' : navigator.platform.startsWith('Win') ? 'Explorer' : 'the file manager';
     const openBtn = UI.button('Open', () => api.hub({ do: 'share', a: 'open' }), 'small primary');
@@ -176,7 +213,7 @@ UI.tab({
         }));
       upBtn.disabled = !cwd;
       list.replaceChildren(...items.map(row));
-      if (!items.length) list.append(el('div', { class: 'hub-empty', text: asking === cwd ? 'Loading…' : 'This folder is empty' }));
+      if (!items.length) list.append(el('div', { class: 'hub-empty', text: asking !== null && asking === cwd ? 'Loading…' : 'This folder is empty' }));
       selBar.hidden = !chosen.size;
       selText.textContent = `${chosen.size} chosen`;
       saveBtn.textContent = `Save to ${UI.fill('{me}')}`;
@@ -187,7 +224,7 @@ UI.tab({
 
     UI.hubOn('fs.list', (m) => {
       if ((m.path || '') !== cwd) return; // an answer for a folder left since
-      asking = '';
+      asking = null;
       if (m.error) {
         items = [];
         status.textContent = m.error;
@@ -218,10 +255,7 @@ UI.tab({
       e.preventDefault();
       // As an array: a FileList reaches the preload as a plain object, which can't be iterated.
       const paths = api.pathsOf ? api.pathsOf([...e.dataTransfer.files]) : [];
-      if (paths.length) {
-        api.hub({ do: 'upload', path: cwd, paths });
-        status.textContent = `Sending ${paths.length === 1 ? 'a file' : `${paths.length} items`} to ${cwd || 'Storage'}…`;
-      }
+      upload(paths);
     });
 
     let loaded = false;
@@ -245,6 +279,32 @@ UI.tab({
       wrap.hidden = !ready;
       if (!ready) { loaded = false; return; }
       uploadBtn.textContent = `Upload from ${UI.fill('{me}')}…`;
+      const mb = (n) => `${(Number(n || 0) / 1048576).toFixed(1)} MB`;
+      const f = s.files || {};
+      // `peer: 'phone'` is what makes a row this page's: the computer↔computer family's own
+      // transfers stay on the Files page (`state.rs::present_phone_files`).
+      const live = (f.current && f.current.peer === 'phone' && f.current)
+        || (f.batch && f.batch.peer === 'phone' && f.batch) || null;
+      const done = (f.last && f.last.peer === 'phone' && f.last) || null;
+      shown = live ? (live.batch || '') : null;
+      progress.hidden = !live && !done;
+      if (live) {
+        const n = Number(live.count || live.files || 0) || 1;
+        const i = Math.min(Number(live.index || 0) + 1, n);
+        const size = Number(live.size || live.bytes || 0);
+        progRow.label.textContent = `“${live.name}”${n > 1 ? ` · ${i} of ${n}` : ''}`;
+        progRow.setHint(`${mb(live.sent)} of ${mb(size)}`);
+        progBar.hidden = false;
+        progBar.firstChild.style.width = `${Math.min(100, Math.round((100 * Number(live.sent || 0)) / Math.max(1, size)))}%`;
+        progCancel.hidden = false;
+      } else if (done) {
+        // The stated result, in the pipeline's own words: where it landed, or why not.
+        progRow.label.textContent = done.ok ? `“${done.name}”` : `Not saved: “${done.name}”`;
+        progRow.setHint(done.text || '');
+        progRow.hint.classList.toggle('bad', !done.ok);
+        progBar.hidden = true;
+        progCancel.hidden = true;
+      }
       if (!loaded && !page.hidden) { loaded = true; open(cwd); }
     };
   },

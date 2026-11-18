@@ -1,6 +1,6 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // Multi-device (Mesh mode, beta) in the one-to-one app: the picture of a mesh on its tab
-// (docs/multi-device.md).
+// (../docs/multi-device.md).
 //   MeshIntro.art()                 -> an element: devices, each one linked to every other
 //
 // There is no "turn it on" popup any more: the mesh is always loaded and stays dormant until a

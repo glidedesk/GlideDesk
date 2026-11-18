@@ -120,8 +120,6 @@ impl Default for KeysState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvmRuntimeState {
     pub mode: String,
-    pub locked: bool,
-    pub linked: bool,
     pub paused: bool,
     pub helper: String,
     pub message: String,
@@ -133,13 +131,27 @@ impl Default for KvmRuntimeState {
     fn default() -> Self {
         Self {
             mode: "home".to_string(),
-            locked: false,
-            linked: true,
             paused: false,
             helper: String::new(),
             message: String::new(),
             lock_error: String::new(),
         }
+    }
+}
+
+/// Set the input-sharing master switch, and the fields that follow from it.
+///
+/// The page (`set_kvm`) and the tray both flip this switch, and both must leave the same fields
+/// behind. Turning it **off** has to clear `mouse` and `keyboard` as well: Windows and macOS gate
+/// the sender on `kvm.keyboard` alone, so leaving it set meant keystrokes kept flowing from a page
+/// that showed sharing as off. Turning it on restores the pointer, which is what the page asks for
+/// (`{mouse: true, shared: true}`); keyboard sharing is the Keyboard tab's own switch and is not
+/// turned on by the cursor switch.
+pub(crate) fn apply_input_sharing(kvm: &mut KvmSettings, on: bool) {
+    kvm.linked = on;
+    kvm.mouse = on;
+    if !on {
+        kvm.keyboard = false;
     }
 }
 
@@ -273,8 +285,9 @@ fn default_60() -> u32 { 60 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamState {
+    /// `on` while this computer is watching the other one's screen. Derived from `watching`
+    /// in `AppState::snapshot`; never written directly.
     pub state: String,
-    pub share: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -303,7 +316,6 @@ impl Default for StreamState {
     fn default() -> Self {
         Self {
             state: "off".to_string(),
-            share: "off".to_string(),
             name: "Display 1".to_string(),
             watching: false,
             display_id: None,
@@ -588,6 +600,14 @@ pub struct SmbPeer {
 pub struct FilesBatch {
     #[serde(default)]
     pub kind: String,
+    /// The batch's id, so a page can cancel it (`cancel_phone_transfer`). Empty for the
+    /// computer↔computer family, whose cancel names the batch through `set_app`.
+    #[serde(default)]
+    pub batch: String,
+    /// Which side the batch is with: empty for the other computer, `phone` for the phone's
+    /// pipelines (`phone/filein.rs`, `phone/fileout.rs`).
+    #[serde(default)]
+    pub peer: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -622,6 +642,12 @@ pub struct FilesClipIncoming {
 pub struct FilesCurrent {
     #[serde(default)]
     pub name: String,
+    /// The batch this file belongs to, so a page can cancel it.
+    #[serde(default)]
+    pub batch: String,
+    /// `phone` when the transfer is with the phone's pipelines, empty for the other computer.
+    #[serde(default)]
+    pub peer: String,
     #[serde(default)]
     pub index: u32,
     #[serde(default)]
@@ -636,6 +662,9 @@ pub struct FilesCurrent {
 pub struct FilesEvent {
     #[serde(default)]
     pub ok: bool,
+    /// `phone` when the phone's pipelines said this, empty for the other computer.
+    #[serde(default)]
+    pub peer: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -824,6 +853,96 @@ pub struct PhoneState {
     pub windows: Vec<serde_json::Value>,
     #[serde(default)]
     pub assets: u32,
+}
+
+/// What the phone hub can do, in the shape the five hub pages read.
+///
+/// Calls, Messages, Photos, Phone files and Open windows were written against this object, which
+/// the desktop never produced: `phone/mod.rs` only echoed the request back, so every page read
+/// `undefined` and stayed disabled. The phone already sends `hub.state` with a per-capability
+/// `perm` (`Hub.kt sendState`), so this is a transport plus a shape, not a new protocol.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneHubState {
+    // The switches, in the order the hub page shows them.
+    pub calls: bool,
+    pub messages: bool,
+    pub media: bool,
+    pub files: bool,
+    #[serde(rename = "callAudio")]
+    pub call_audio: bool,
+    #[serde(rename = "callPause")]
+    pub call_pause: bool,
+    #[serde(rename = "btDevice", default)]
+    pub bt_device: String,
+
+    // Linkage. Derived in `snapshot()` from `phone`, which is the authority, so the two cannot
+    // disagree about whether a phone is connected or what it is called.
+    pub connected: bool,
+    pub name: String,
+    /// True once this phone has answered `hub.state`. An older companion never does, and the
+    /// pages then say "waiting for the phone" rather than reporting the feature as off.
+    pub supported: bool,
+
+    /// The phone's own per-capability answer, stored verbatim: `{calls, messages, media, files}`,
+    /// each `{perm, missing, …}`. `UI.hubReady` reads `perm[what].perm` and nothing else, and the
+    /// payload carries more per capability than a struct would survive a version skew with.
+    pub perm: serde_json::Value,
+    #[serde(default)]
+    pub bt: serde_json::Value,
+    #[serde(default)]
+    pub opens: bool,
+
+    // Present when this build can do it. Null is "not available here", which the pages render as
+    // such instead of as "off".
+    #[serde(default)]
+    pub call: Option<serde_json::Value>,
+    pub ended: bool,
+    pub unread: u32,
+    pub muted: bool,
+    #[serde(default)]
+    pub audio: Option<serde_json::Value>,
+    #[serde(rename = "canAudio")]
+    pub can_audio: bool,
+    #[serde(rename = "btSettings")]
+    pub bt_settings: bool,
+    #[serde(rename = "pairWatch")]
+    pub pair_watch: bool,
+    #[serde(default)]
+    pub share: Option<serde_json::Value>,
+    #[serde(rename = "shareSheet")]
+    pub share_sheet: bool,
+}
+
+impl Default for PhoneHubState {
+    fn default() -> Self {
+        Self {
+            calls: false,
+            messages: false,
+            media: false,
+            files: false,
+            call_audio: true,
+            call_pause: false,
+            bt_device: String::new(),
+            connected: false,
+            name: String::new(),
+            supported: false,
+            // An empty object means no capability is granted yet, which `hubReady` reads as
+            // "not ready" — the honest answer before the phone has said anything.
+            perm: serde_json::json!({}),
+            bt: serde_json::json!({}),
+            opens: false,
+            call: None,
+            ended: false,
+            unread: 0,
+            muted: false,
+            audio: None,
+            can_audio: false,
+            bt_settings: false,
+            pair_watch: false,
+            share: None,
+            share_sheet: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1101,6 +1220,14 @@ pub struct MountState {
     pub drive: String,
     #[serde(default)]
     pub via: String,
+    /// The endpoint, secret and all, so the page can copy it somewhere else — another file
+    /// manager, another computer on the same desk.
+    #[serde(default)]
+    pub address: String,
+    /// The sentence about All-files access when the phone refuses to list its own storage
+    /// (FR-015), separate from `message` so the page can point at the phone's setting.
+    #[serde(default)]
+    pub permission: String,
 }
 
 impl Default for MountState {
@@ -1112,6 +1239,8 @@ impl Default for MountState {
             message: String::new(),
             drive: String::new(),
             via: String::new(),
+            address: String::new(),
+            permission: String::new(),
         }
     }
 }
@@ -1723,7 +1852,7 @@ pub struct FullState {
     #[serde(default)]
     pub setup: SetupState,
     /// Multi-device mesh: which devices are connected, and who is driving whom.
-    /// Dormant (and invisible) until two devices are connected (docs/mesh.md).
+    /// Dormant (and invisible) until two devices are connected (../docs/mesh.md).
     #[serde(default)]
     pub mesh: MeshState,
     #[serde(default)]
@@ -1748,6 +1877,8 @@ pub struct FullState {
     pub now_playing: Option<NowPlayingState>,
     #[serde(rename = "peerFingerprints", default)]
     pub peer_fingerprints: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub hub: PhoneHubState,
     #[serde(default)]
     pub startup: bool,
 }
@@ -1789,7 +1920,7 @@ impl FullState {
     /// Pairing used to overwrite `paired` and nothing else, so pairing a second device quietly
     /// dropped the first from the desk: its token went with it, and the next dial met a refusal
     /// with no way back but a new code. Additive: the desk keeps every device it was introduced
-    /// to (`FR-013`, `specs/001-multi-device-mesh`).
+    /// to (`FR-013`, `../specs/001-multi-device-mesh`).
     ///
     /// Called with the state already locked for writing, so it does no I/O of its own: the caller
     /// persists the peers list once the new pair is in place.
@@ -1813,6 +1944,30 @@ impl FullState {
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<RwLock<FullState>>,
+    /// What the phone's two file pipelines last reported (`phone/wire.rs`). Not part of
+    /// `FullState`: it is not persisted and has no JSON shape of its own — `snapshot()` formats it
+    /// into the same `files.*` rows the computer↔computer family uses, so both pages show one
+    /// truth. The pipelines are the writers; this holds their last word.
+    phone_transfers: Arc<RwLock<PhoneTransfers>>,
+}
+
+/// The phone pipelines' own rows, in their own words (`TransferRow`), with when they were said.
+#[derive(Debug, Clone, Default)]
+pub struct PhoneTransfers {
+    /// Batches running or just finished, as the pipelines state them.
+    pub rows: Vec<crate::phone::wire::TransferRow>,
+    /// The newest finished batch: what a page shows after the progress row goes.
+    pub last: Option<crate::phone::wire::TransferRow>,
+}
+
+impl PhoneTransfers {
+    /// The batch a page shows progress for: the first one still running, newest first.
+    fn running(&self) -> Option<&crate::phone::wire::TransferRow> {
+        self.rows
+            .iter()
+            .filter(|r| !matches!(r.state.as_str(), "done" | "failed" | "cancelled"))
+            .max_by_key(|r| r.at)
+    }
 }
 
 impl AppState {
@@ -1878,6 +2033,7 @@ impl AppState {
             notifs: FeatureToggleState::default(),
             files: FilesState::default(),
             phone: PhoneState::default(),
+            hub: PhoneHubState::default(),
             wake: WakeState::default(),
             firewall: FirewallState::default(),
             terminal: TerminalState::default(),
@@ -1952,14 +2108,19 @@ impl AppState {
             }
         }
 
-        // Pointer speed and the other Cursor preferences, so a slider that was moved
-        // is still where it was left next time the app opens.
+        // The Cursor and Keyboard tabs' preferences — pointer speed, the scroll and gesture
+        // switches, which direction control flows, the sharing master switch — so every control
+        // comes back where it was left instead of at its default after every restart.
         #[cfg(not(test))]
         if let Some(k) = crate::pairstore::load_kvm() {
-            initial_state.kvm.speed = k.speed;
-            initial_state.kvm.reverse_scroll = k.reverse_scroll;
-            initial_state.kvm.gestures = k.gestures;
-            initial_state.kvm.resistance_ms = k.resistance_ms;
+            k.apply(&mut initial_state.kvm);
+        }
+
+        // The App switch on the General page ("Show a popup when switching"): a choice, so a
+        // switch turned off has to still be off after a restart.
+        #[cfg(not(test))]
+        if let Some(a) = crate::pairstore::load_app() {
+            a.apply(&mut initial_state.app);
         }
 
         // The Files page choices (folder shared, sharing on or off, received folder,
@@ -1989,12 +2150,52 @@ impl AppState {
 
         Self {
             inner: Arc::new(RwLock::new(initial_state)),
+            phone_transfers: Arc::new(RwLock::new(PhoneTransfers::default())),
         }
+    }
+
+    /// The phone pipelines' last word (`phone/mod.rs::publish_transfers`). The pipelines call
+    /// this through `push_state`; nothing else writes it.
+    pub fn set_phone_transfers(&self, t: PhoneTransfers) {
+        *self.phone_transfers.write() = t;
+    }
+
+    pub fn phone_transfers(&self) -> PhoneTransfers {
+        self.phone_transfers.read().clone()
     }
 
     pub fn snapshot(&self) -> FullState {
         let mut snap = self.inner.read().clone();
         snap.addresses = local_ip_addresses();
+        // The hub pages talk to the phone *app* over the session, so a phone on the desk is a
+        // connected phone — that is also what `UI.isPhone` uses to show the pages in the first
+        // place (`ui-kit.js`). Deriving these from `phone.connected` alone (the ADB/scrcpy mirror)
+        // made the two disagree: with the phone's session up and listed in the sidebar, Phone
+        // Files said "Connect your phone to use Files: click it at the top of the sidebar" and the
+        // pointer had nowhere to go, because clicking the phone does not start a mirror (`T086`).
+        let phone_peer = snap
+            .clients
+            .iter()
+            .find(|c| c.os.eq_ignore_ascii_case("android"));
+        snap.hub.connected = phone_peer.is_some() || snap.phone.connected.is_some();
+        snap.hub.name = phone_peer
+            .map(|p| p.name.clone())
+            .or_else(|| snap.phone.connected.as_ref().map(|p| p.name.clone()))
+            .unwrap_or_default();
+        // `stream.state` answers exactly one question — is this computer watching the other
+        // one's screen — and `watching` is the fact that decides it. Four separate writers used
+        // to keep a second copy, and one of them wrote "active", a value no page understood.
+        snap.stream.state = if snap.stream.watching { "on" } else { "off" }.to_string();
+        // Cursor sharing over Bluetooth: `kvm.ble` is the person's setting and the transport is
+        // the session's, so "paused" is the pair of them — off over Bluetooth, back on over Wi-Fi
+        // — rather than a flag of its own. Five gates read it and nothing ever wrote it, which is
+        // why it is derived here. (Every session this build makes is TCP on 47800, so it reads
+        // false today; the rule is the ported one, so a BLE link would start working.)
+        snap.kvm_state.paused = !snap.kvm.ble && snap.net.transport == "ble";
+        // The phone's transfers are the same three rows, when the phone is the newest thing
+        // happening (`../specs/003-mount-without-adb/plan.md` § state.rs). The pipelines own the
+        // numbers; this only puts them where both Files pages already look.
+        snap.files = present_phone_files(snap.files, &self.phone_transfers.read());
         snap
     }
 
@@ -2112,47 +2313,23 @@ impl AppState {
         true
     }
 
-    pub fn set_client(&self, client: Option<PeerInfo>) {
+    /// Every device is gone: an explicit Disconnect, or a session that ended.
+    ///
+    /// The pairings stay — a disconnect is not a "forget" — and this is the one place that puts
+    /// the desk back in its dormant shape, so no teardown path can leave a stale partner or a
+    /// pointer still assigned to a device that has left. Use `add_client` to record a device
+    /// arriving; there is deliberately no `Some` counterpart here.
+    pub fn clear_clients(&self) {
         let mut s = self.inner.write();
-        s.pairing = None;
-        match client {
-            Some(c) => {
-                s.client = Some(c.clone());
-                s.peer = Some(c.clone());
-                let fp = s.peer_fingerprints.get(&c.id).cloned();
-                // A live client only fills in who is here; it must never overwrite a pairing
-                // (that would throw away its token and leave the pair unable to reconnect).
-                if s.paired.is_none() {
-                    s.paired = Some(PairedPeer {
-                        mac_id: c.id.clone(),
-                        mac_name: c.name.clone(),
-                        os: c.os.clone(),
-                        address: c.address.clone(),
-                        token: None,
-                        tls_fingerprint: fp,
-                    });
-                }
-                s.link.state = "connected".to_string();
-                s.link.mac_name = Some(c.name.clone());
-                s.link.peer_name = Some(c.name.clone());
-                if !s.clients.iter().any(|p| p.id == c.id) {
-                    s.clients.push(c.clone());
-                }
-                note_session_connected(&mut s, &c);
-            }
-            None => {
-                s.peer = None;
-                s.client = None;
-                // The pairing stays: a disconnect is not a "forget".
-                s.link = LinkState::default();
-                s.clients.clear();
-                s.mesh.clear_partner();
-                s.mesh.sessions.clear();
-                s.mesh.refresh_active();
-                s.input = "home".to_string();
-                s.kvm_state.mode = "home".to_string();
-            }
-        }
+        s.peer = None;
+        s.client = None;
+        s.link = LinkState::default();
+        s.clients.clear();
+        s.mesh.clear_partner();
+        s.mesh.sessions.clear();
+        s.mesh.refresh_active();
+        s.input = "home".to_string();
+        s.kvm_state.mode = "home".to_string();
     }
 
     pub fn set_pairing(&self, pairing: Option<PairingState>) {
@@ -2246,6 +2423,27 @@ impl AppState {
     /// True once two or more devices are connected: the mesh is no longer dormant.
     pub fn mesh_active(&self) -> bool {
         self.inner.read().mesh.active
+    }
+
+    /// Whether one connected device announced that it speaks the mesh.
+    ///
+    /// `mesh_active` counts devices: two or more. That answers "is this a multi-device desk", not
+    /// "will the other app understand what I send". The ordinary two-computer desk has one session
+    /// and both computers speak the mesh, so the count said "dormant" and the send path stripped
+    /// the handover's `route` — the other side then took the pointer as a build without the mesh
+    /// does, silently, and never sent the `kvm.accept` this side was waiting for (`T079`).
+    pub fn peer_speaks_mesh(&self, id: &str) -> bool {
+        self.inner
+            .read()
+            .mesh
+            .sessions
+            .iter()
+            .any(|s| s.id.eq_ignore_ascii_case(id) && s.mesh)
+    }
+
+    /// Whether any connected device speaks the mesh.
+    pub fn any_peer_speaks_mesh(&self) -> bool {
+        self.inner.read().mesh.sessions.iter().any(|s| s.mesh)
     }
 
     /// This device's id, as it appears on the wire (the host name, lowercased).
@@ -2448,7 +2646,6 @@ impl AppState {
             .as_ref()
             .filter(|p| p.mac_id.eq_ignore_ascii_case(peer_id))
             .and_then(|p| p.token.clone())
-            .or_else(|| s.paired.as_ref().and_then(|p| p.token.clone()))
     }
 
     /// The paired device that lives at `address`, if this desk knows one.
@@ -2513,6 +2710,31 @@ impl AppState {
     /// connected and anything the person removed.
     pub fn dial_targets(&self) -> Vec<(String, String)> {
         let s = self.inner.read();
+
+        // Where a paired device is *now*, if discovery has heard it lately. `pairs.json` records
+        // the address the device had the day it was paired, and a DHCP lease is not a promise:
+        // the desk found the Linux screen moved from .8 to .14 while the app dialled `.8` every
+        // minute and logged "did not answer", with the new address in its own discovery list the
+        // whole time (`T084`). A beacon is two seconds old at most on a working network; five
+        // minutes leaves room for a laptop that slept, and an old entry is not used after that.
+        const DISCOVERED_FRESH_MS: u64 = 5 * 60 * 1000;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let discovered = |id: &str, name: &str, os: &str| -> Option<String> {
+            s.found
+                .iter()
+                .filter(|f| {
+                    f.id.eq_ignore_ascii_case(id)
+                        || (f.name.eq_ignore_ascii_case(name) && f.os.eq_ignore_ascii_case(os))
+                })
+                .filter(|f| {
+                    f.last_seen
+                        .map(|at| now_ms.saturating_sub(at) <= DISCOVERED_FRESH_MS)
+                        .unwrap_or(false)
+                })
+                .filter_map(|f| f.address.clone())
+                .find(|a| !a.trim().is_empty())
+        };
+
         let mut out: Vec<(String, String)> = Vec::new();
         let mut push = |id: &str, address: Option<&String>| {
             let Some(addr) = address else { return };
@@ -2536,10 +2758,12 @@ impl AppState {
             out.push((id.to_string(), addr.clone()));
         };
         for p in &s.known_peers {
-            push(&p.mac_id, p.address.as_ref());
+            let seen = discovered(&p.mac_id, &p.mac_name, &p.os);
+            push(&p.mac_id, seen.as_ref().or(p.address.as_ref()));
         }
         if let Some(p) = &s.paired {
-            push(&p.mac_id, p.address.as_ref());
+            let seen = discovered(&p.mac_id, &p.mac_name, &p.os);
+            push(&p.mac_id, seen.as_ref().or(p.address.as_ref()));
         }
         out
     }
@@ -2937,6 +3161,59 @@ fn better_address(current: Option<&String>, new: Option<&String>) -> Option<Stri
 }
 
 /// Collect all non-loopback LAN IPv4 addresses this machine is reachable on.
+/// Put the phone's newest transfer into the rows both Files pages read.
+///
+/// A running phone batch is presented (it is, by definition, the newest thing happening); a
+/// finished one only when it happened after the computer↔computer family's last word. Nothing is
+/// presented when the phone has been quiet, so the other family's row is not overwritten.
+fn present_phone_files(
+    mut files: FilesState,
+    phone: &PhoneTransfers,
+) -> FilesState {
+    if let Some(row) = phone.running() {
+        files.batch = Some(FilesBatch {
+            kind: row.kind.clone(),
+            batch: row.batch.clone(),
+            peer: row.peer.clone(),
+            name: row.name.clone(),
+            files: row.files,
+            index: row.done,
+            sent: row.got,
+            bytes: row.bytes,
+        });
+        files.current = Some(FilesCurrent {
+            name: row.name.clone(),
+            batch: row.batch.clone(),
+            peer: row.peer.clone(),
+            index: row.done,
+            count: row.files,
+            sent: row.got,
+            size: row.bytes,
+        });
+        return files;
+    }
+    let other_at = files.last.as_ref().map(|e| e.at).unwrap_or(0);
+    if let Some(row) = phone.last.as_ref().filter(|r| r.at >= other_at) {
+        files.current = None;
+        files.batch = None;
+        files.last = Some(FilesEvent {
+            ok: row.state == "done",
+            peer: row.peer.clone(),
+            name: row.name.clone(),
+            // The stated result, not a sentence invented here: where it landed, or why not.
+            text: match row.state.as_str() {
+                "done" => row.where_to.clone(),
+                // The pipeline's own word for it (`FileIn::cancel_batch`), so a cancelled save
+                // can never read as "saved".
+                "cancelled" => "cancelled".to_string(),
+                _ => row.error.clone(),
+            },
+            at: row.at,
+        });
+    }
+    files
+}
+
 pub fn local_ip_addresses() -> Vec<String> {
     let mut addrs = Vec::new();
     // 1. Direct UDP connection probe (gets default gateway LAN IP without sending packets)
@@ -3026,6 +3303,97 @@ pub fn whoami_host() -> String {
 mod tests {
     use super::*;
 
+    /// One phone batch as its pipeline states it (`phone/wire.rs`).
+    fn phone_row(at: u64, state: &str) -> crate::phone::wire::TransferRow {
+        crate::phone::wire::TransferRow {
+            at,
+            batch: "b1".to_string(),
+            kind: "send".to_string(),
+            name: "holiday".to_string(),
+            files: 3,
+            done: if state == "transferring" { 1 } else { 3 },
+            bytes: 300,
+            got: if state == "transferring" { 100 } else { 300 },
+            state: state.to_string(),
+            error: if state == "failed" {
+                "1 of 3 files arrived".to_string()
+            } else {
+                String::new()
+            },
+            peer: "phone".to_string(),
+            where_to: "/Users/x/Downloads".to_string(),
+        }
+    }
+
+    #[test]
+    fn phone_transfer_is_the_one_presented_while_it_runs() {
+        let state = AppState::new();
+        // The computer↔computer family said something afterwards; a batch that is still running
+        // is nevertheless the newest thing happening.
+        {
+            let mut s = state.inner.write();
+            s.files.last = Some(FilesEvent {
+                ok: true,
+                peer: String::new(),
+                name: "a.txt".to_string(),
+                text: "to Downloads".to_string(),
+                at: u64::MAX,
+            });
+        }
+        state.set_phone_transfers(PhoneTransfers {
+            rows: vec![phone_row(1000, "transferring")],
+            last: None,
+        });
+        let snap = state.snapshot();
+        let b = snap.files.batch.expect("a running phone batch is presented");
+        assert_eq!(b.peer, "phone", "the page can name the side");
+        assert_eq!(b.sent, 100, "bytes from the pipeline, not a copy of them");
+        assert_eq!(b.bytes, 300);
+        let c = snap.files.current.expect("a progress row");
+        assert_eq!((c.index, c.count), (1, 3));
+    }
+
+    #[test]
+    fn a_finished_phone_batch_is_stated_not_dropped() {
+        let state = AppState::new();
+        state.set_phone_transfers(PhoneTransfers {
+            rows: Vec::new(),
+            last: Some(phone_row(2000, "done")),
+        });
+        let snap = state.snapshot();
+        let last = snap.files.last.expect("the result is stated");
+        assert!(last.ok);
+        assert_eq!(last.peer, "phone");
+        assert_eq!(last.text, "/Users/x/Downloads", "where it landed, as stated");
+        assert!(
+            snap.files.current.is_none() && snap.files.batch.is_none(),
+            "no progress row is left behind"
+        );
+    }
+
+    #[test]
+    fn an_older_phone_transfer_does_not_replace_the_other_computers_row() {
+        let state = AppState::new();
+        {
+            let mut s = state.inner.write();
+            s.files.last = Some(FilesEvent {
+                ok: true,
+                peer: String::new(),
+                name: "newer.txt".to_string(),
+                text: "to Downloads".to_string(),
+                at: 5000,
+            });
+        }
+        state.set_phone_transfers(PhoneTransfers {
+            rows: Vec::new(),
+            last: Some(phone_row(1000, "done")),
+        });
+        let snap = state.snapshot();
+        let last = snap.files.last.expect("the other family's row stays");
+        assert_eq!(last.name, "newer.txt");
+        assert!(last.peer.is_empty());
+    }
+
     #[test]
     fn layout_defaults_put_the_pair_side_by_side() {
         // A Windows PC and a Mac must come up on opposite edges without the user
@@ -3056,6 +3424,122 @@ mod tests {
         assert_eq!(history[2].text, "two");
         assert_eq!(history[0].dir, "out");
         assert!(history[2].timestamp > 0);
+    }
+
+    #[test]
+    fn hub_state_serializes_every_key_the_pages_read() {
+        // The keys the hub pages read off `s.hub`. A key this struct does not serialize is
+        // `undefined` in the page, and every page that guards on it stays silently disabled —
+        // which is exactly what happened before `PhoneHubState` existed.
+        //
+        // Read by: ui-hub.js (`hub[what]`, `connected`, `perm`, `perm.opens`, `supported`, `name`),
+        // ui-calls.js (`call`, `muted`, `audio`, `callAudio`, `canAudio`, `btSettings`,
+        // `pairWatch` and the `btDevice` opt), ui-messages.js (`unread`), ui-media.js,
+        // ui-pfiles.js (`share`).
+        let hub = serde_json::to_value(PhoneHubState::default()).expect("phone hub serializes");
+        let obj = hub.as_object().expect("the phone hub is a JSON object");
+        for key in [
+            "calls",
+            "messages",
+            "media",
+            "files",
+            "connected",
+            "name",
+            "supported",
+            "perm",
+            "bt",
+            "opens",
+            "call",
+            "unread",
+            "muted",
+            "audio",
+            "callAudio",
+            "canAudio",
+            "btSettings",
+            "pairWatch",
+            "btDevice",
+            "share",
+        ] {
+            assert!(
+                obj.contains_key(key),
+                "the hub pages read `hub.{}`, but PhoneHubState does not serialize it",
+                key
+            );
+        }
+        // `perm` is indexed by capability (`perm[what].perm`, `perm.bt`): an array or a string
+        // would leave every page reading `undefined` and looking unauthorised.
+        assert!(obj["perm"].is_object(), "hub.perm must be an object keyed by capability");
+        // The default is "the phone has not answered yet", which `hubReady` reads as not ready —
+        // not an error and not a false grant.
+        assert_eq!(obj["perm"], serde_json::json!({}));
+        assert_eq!(obj["supported"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn the_input_sharing_switch_clears_both_directions() {
+        // §2.2: the tray and the page are two controls for one switch, and both go through
+        // `apply_input_sharing`, so neither can leave the fields in a state the other cannot
+        // produce. Off must clear `mouse` and `keyboard`: the sender gates on `kvm.keyboard`
+        // alone on Windows and macOS, which is how keystrokes kept flowing from a page that
+        // showed sharing as off.
+        let mut kvm = KvmSettings::default();
+        kvm.linked = true;
+        kvm.mouse = true;
+        kvm.keyboard = true;
+
+        apply_input_sharing(&mut kvm, false);
+        assert!(!kvm.linked);
+        assert!(!kvm.mouse, "the pointer stops too");
+        assert!(!kvm.keyboard, "and the keys, which is what the bug was");
+
+        apply_input_sharing(&mut kvm, true);
+        assert!(kvm.linked);
+        assert!(kvm.mouse, "back on, as the page's {{mouse:true, shared:true}} asks");
+        assert!(!kvm.keyboard, "keyboard sharing is the Keyboard tab's switch, not this one");
+
+        // Two controls, one result: whatever order they are used in, the same fields follow.
+        let mut via_tray = KvmSettings::default();
+        apply_input_sharing(&mut via_tray, true);
+        apply_input_sharing(&mut via_tray, false);
+        assert_eq!(
+            (via_tray.linked, via_tray.mouse, via_tray.keyboard),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn paused_needs_both_bluetooth_facts() {
+        // `paused` gates five KVM paths and "Cursor sharing is off over Bluetooth" in the UI, and
+        // had no writer at all. It is now derived: Bluetooth sharing switched off *and* a session
+        // carried by Bluetooth.
+        let state = AppState::new();
+        assert!(!state.snapshot().kvm_state.paused, "a Wi-Fi session is never paused");
+
+        state.inner.write().kvm.ble = false;
+        assert!(!state.snapshot().kvm_state.paused, "off over Bluetooth, but this is not one");
+        state.inner.write().net.transport = "ble".to_string();
+        assert!(state.snapshot().kvm_state.paused);
+
+        state.inner.write().kvm.ble = true;
+        assert!(
+            !state.snapshot().kvm_state.paused,
+            "sharing over Bluetooth was allowed, so nothing is paused"
+        );
+    }
+
+    #[test]
+    fn stream_state_follows_watching() {
+        // `stream.state` had four writers and no owner: `set_remote` even wrote "active", a value
+        // no page understood. It is now derived from `watching` in `snapshot`, so whatever sets
+        // `watching` is what the Receive page and the Overview row see.
+        let state = AppState::new();
+        assert_eq!(state.snapshot().stream.state, "off");
+
+        state.inner.write().stream.watching = true;
+        assert_eq!(state.snapshot().stream.state, "on");
+
+        state.inner.write().stream.watching = false;
+        assert_eq!(state.snapshot().stream.state, "off");
     }
 
     #[test]
@@ -3102,6 +3586,59 @@ mod tests {
         let current = &app_state.inner.read().found[0];
         assert_eq!(current.address.as_deref(), Some("192.168.4.9"));
         assert_eq!(current.id, "VASANTH");
+    }
+
+    /// `T086`: the hub pages talk to the phone *app* over its session, so a phone on the desk is
+    /// connected — the same rule the sidebar uses to show those pages at all (`UI.isPhone`).
+    ///
+    /// Seen on the desk: the emulator was paired and listed (`Session with 4daffb… (android)
+    /// added`), the sidebar showed Phone Files, and the page said "Connect your phone to use Files:
+    /// click it at the top of the sidebar" — advice that cannot work, because clicking the phone
+    /// starts nothing. `hub.connected`/`hub.name` were derived from `phone.connected`, which only
+    /// the ADB/scrcpy mirror ever sets.
+    #[test]
+    fn a_phone_on_the_desk_is_a_connected_phone() {
+        let app_state = AppState::new();
+        let fresh = app_state.snapshot();
+        assert!(!fresh.hub.connected, "nothing is connected yet");
+        assert_eq!(fresh.hub.name, "", "and there is no phone to name");
+
+        let phone = PeerInfo {
+            id: "4daffb9ea4761ef7ba3772dec88662ce".to_string(),
+            name: "sdk_gphone64_arm64".to_string(),
+            os: "android".to_string(),
+            address: Some("127.0.0.1".to_string()),
+            port: Some(47800),
+            last_seen: None,
+            invited: None,
+        };
+        assert!(app_state.add_client(phone));
+
+        let snap = app_state.snapshot();
+        assert!(
+            snap.hub.connected,
+            "the phone's session is up, so its pages are usable"
+        );
+        assert_eq!(
+            snap.hub.name, "sdk_gphone64_arm64",
+            "and the page can say whose phone it is instead of \"your phone\""
+        );
+
+        // A computer on the desk is not a phone.
+        let pc = PeerInfo {
+            id: "vasanth".to_string(),
+            name: "VASANTH".to_string(),
+            os: "win".to_string(),
+            address: Some("192.168.4.9".to_string()),
+            port: Some(47800),
+            last_seen: None,
+            invited: None,
+        };
+        let mac_only = AppState::new();
+        assert!(mac_only.add_client(pc));
+        let snap = mac_only.snapshot();
+        assert!(!snap.hub.connected, "a Windows screen has no calls to share");
+        assert_eq!(snap.hub.name, "");
     }
 
     #[test]
@@ -3239,7 +3776,7 @@ mod tests {
         };
 
         // A live client must not overwrite the pairing (or its token).
-        app_state.set_client(Some(peer));
+        assert!(app_state.add_client(peer), "a device arriving is recorded");
         let snap = app_state.snapshot();
         assert_eq!(snap.link.state, "connected");
         assert_eq!(
@@ -3258,7 +3795,7 @@ mod tests {
         );
 
         // An explicit disconnect keeps it too; only "forget" clears it.
-        app_state.set_client(None);
+        app_state.clear_clients();
         assert!(app_state.snapshot().paired.is_some());
     }
 
@@ -3373,6 +3910,30 @@ mod tests {
     }
 
     #[test]
+    fn a_connected_peer_that_announced_the_mesh_is_not_dormant_for_the_wire() {
+        // `T079`: dormancy counts screens; capability is what the peer said in its `hello`. The
+        // two-computer desk is one session — dormant — and both apps speak the mesh.
+        let app_state = AppState::new();
+        assert!(!app_state.any_peer_speaks_mesh(), "nobody connected");
+
+        app_state.add_client(peer("vasanth", "192.168.4.9"));
+        assert!(!app_state.mesh_active(), "one device is still the two-computer desk");
+        assert!(
+            !app_state.peer_speaks_mesh("vasanth"),
+            "a session's capabilities are learned from its hello, not assumed"
+        );
+
+        app_state.learn_session_capabilities("VASANTH", true);
+        assert!(app_state.any_peer_speaks_mesh());
+        assert!(
+            app_state.peer_speaks_mesh("vasanth"),
+            "ids are compared without case"
+        );
+        assert!(!app_state.peer_speaks_mesh("laptop"), "a device that is not here is not asked");
+        assert!(!app_state.mesh_active(), "the number of screens did not change");
+    }
+
+    #[test]
     fn activating_the_mesh_changes_no_setting() {
         // FR-004: turning the mesh on (a second device appearing) must not touch anything the
         // person chose. Compare the whole settings surface before and after.
@@ -3450,7 +4011,7 @@ mod tests {
         app_state.set_mesh_partner(Some("laptop"), Role::Driven);
         assert_eq!(app_state.snapshot().input, "driven");
 
-        app_state.set_client(None);
+        app_state.clear_clients();
         let snap = app_state.snapshot();
         assert!(snap.mesh.sessions.is_empty());
         assert!(snap.mesh.partner.is_none());
@@ -3473,10 +4034,6 @@ mod tests {
         );
     }
 
-    /// A device is an older app until its `hello`/`welcome` says otherwise, and the pool must see
-    /// exactly that: an older app is never sent a stamped relay or asked to pass a crossing on
-    /// (`FR-016`, `contracts/wire.md` rule 4).
-    #[test]
     /// Two devices with a session each, and a phone paired with one of them only: the phone
     /// appears on the other through the roster, without a second pairing (`FR-021`, US4).
     #[test]
@@ -3711,6 +4268,58 @@ mod tests {
             .any(|(id, addr)| id == "laptop" && addr == "192.168.4.12:47800"));
     }
 
+    /// `T084`: a paired device that comes back on another address is dialled where it is now.
+    ///
+    /// The address in `pairs.json` is where the device was the day it was paired, and a DHCP lease
+    /// is not a promise. Found on the desk: the Linux screen moved from `192.168.4.8` to
+    /// `192.168.4.14`, discovery logged the new address, and the app dialled `.8` every minute for
+    /// hours — "did not answer", with the right answer already in its own peer list.
+    #[test]
+    fn a_paired_device_is_dialled_where_discovery_saw_it_now() {
+        let a = AppState::new();
+        a.remember_peer(
+            "glidedesk-linux",
+            "glidedesk-linux",
+            "linux",
+            Some("192.168.4.8".to_string()),
+            Some("tok".to_string()),
+        );
+        assert_eq!(
+            a.dial_targets(),
+            vec![("glidedesk-linux".to_string(), "192.168.4.8".to_string())],
+            "with no beacon yet, the address it was paired at is the only one there is"
+        );
+
+        a.update_found_peer(PeerInfo {
+            id: "glidedesk-linux".to_string(),
+            name: "glidedesk-linux".to_string(),
+            os: "linux".to_string(),
+            address: Some("192.168.4.14".to_string()),
+            port: Some(47800),
+            last_seen: None,
+            invited: None,
+        });
+        assert_eq!(
+            a.dial_targets(),
+            vec![("glidedesk-linux".to_string(), "192.168.4.14".to_string())],
+            "a fresh beacon is newer than the lease written into pairs.json"
+        );
+
+        // An entry last heard hours ago says nothing about where the device is now: a laptop that
+        // slept and came back on a third address must not be dialled at the second one forever.
+        {
+            let mut s = a.inner.write();
+            s.found[0].last_seen = Some(
+                (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_sub(6 * 60 * 1000),
+            );
+        }
+        assert_eq!(
+            a.dial_targets(),
+            vec![("glidedesk-linux".to_string(), "192.168.4.8".to_string())],
+            "an old beacon gives the dial back to the stored address"
+        );
+    }
+
     /// Every paired device keeps its own token: a second computer must not be refused because the
     /// first one paired last (`pairs.json` holds them all).
     #[test]
@@ -3767,6 +4376,10 @@ mod tests {
         assert_eq!(a.authenticate_peer(Some("laptop"), Some("tok-b"), None), None);
     }
 
+    /// A device is an older app until its `hello`/`welcome` says otherwise, and the pool must see
+    /// exactly that: an older app is never sent a stamped relay or asked to pass a crossing on
+    /// (`FR-016`, `contracts/wire.md` rule 4).
+    #[test]
     fn a_device_is_legacy_until_it_says_it_speaks_the_mesh() {
         let app_state = AppState::new();
         app_state.add_client(peer("desktop", "192.168.4.11"));
@@ -4261,7 +4874,7 @@ mod tests {
             "files.received", "files.receivedFolder",
             "net.radio", "net.bleOff", "net.error", "net.ssid", "net.linked", "net.why",
             "net.hotspotSsid", "net.hotspotSaved", "net.location",
-            "mount.via",
+            "mount.via", "mount.address", "mount.permission", "mount.drive", "mount.mounted",
             "phone.assets",
             "stream.width", "stream.height", "stream.stats",
             "link.busy",

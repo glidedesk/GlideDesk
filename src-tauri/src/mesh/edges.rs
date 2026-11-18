@@ -1,9 +1,9 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! Which device is behind each side of this screen, and where along it a crossing lands.
 //!
-//! Reference: `ui/shared/kvm-edges.js` (`SIDES`, `normalizeEdges`, `assignEdge`, `edgeForPeer`,
-//! `setRemoteEdge`, `clearPeer`, `migrateEdges`). Scenarios: `ui/shared/test/kvm-edges.js`, which
-//! stays the executable specification: every test below is one of its cases.
+//! Reference: `TwinDesk/ui/shared/kvm-edges.js` (`SIDES`, `normalizeEdges`, `assignEdge`, `edgeForPeer`,
+//! `setRemoteEdge`, `clearPeer`, `migrateEdges`). Scenarios: its `shared/test/kvm-edges.js`, whose
+//! cases the tests below re-state one for one. Every rule kept here comes from one of them.
 //!
 //! The rules the port must keep, because they are what makes the picker impossible to break:
 //!
@@ -16,7 +16,7 @@
 //!   exactly one side is set, so an older build still reads the file it expects.
 //!
 //! While fewer than two devices are connected the mesh is dormant and nothing here is consulted:
-//! the two-device app keeps using `layout.side`, exactly as before (`docs/mesh.md`).
+//! the two-device app keeps using `layout.side`, exactly as before (`../docs/mesh.md`).
 
 use serde::{Deserialize, Serialize};
 
@@ -221,7 +221,7 @@ mod tests {
         e
     }
 
-    /// `ui/shared/test/kvm-edges.js`, "normalizeEdges".
+    /// `TwinDesk/ui/shared/test/kvm-edges.js`, "normalizeEdges".
     #[test]
     fn normalization_drops_what_is_not_a_device() {
         assert_eq!(none().normalize(), none());

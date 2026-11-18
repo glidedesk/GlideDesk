@@ -21,8 +21,8 @@
     // PHONE_GRACE_MS after it drops, so a Wi-Fi blip doesn't hand the session back.
     PHONE_GRACE_MS: 30000,
     PING_MS: 1000,
-    TIMEOUT_MS: 12000, // close the session after this much silence (resilient to swap thrashing and GC pauses under memory pressure)
-    // Multi-device only (docs/mesh.md): many devices at once. A link that is selected, driving or being
+    TIMEOUT_MS: 8000, // close the session after this much silence (a busy or throttled computer can miss a ping or two)
+    // Multi-device only (../docs/mesh.md): many devices at once. A link that is selected, driving or being
     // driven keeps PING_MS/TIMEOUT_MS; the others are checked more rarely so ten links cost little.
     MAX_DEVICES: 10,
     IDLE_PING_MS: 5000,
@@ -64,7 +64,7 @@
     CLIP_IMAGE_PART_BYTES: 256 * 1024, // raw bytes per clip.image.part (base64 on the wire)
     CLIP_SKEW_MS: 10 * 60 * 1000, // a copy time further ahead of our clock than this is clamped (a clock that wrong must not win for ever)
     FILE_CHUNK_BYTES: 64 * 1024, // raw bytes per file.chunk (base64 on the wire)
-    FILE_MAX_BYTES: 4 * 1024 * 1024 * 1024, // largest dropped file
+    FILE_MAX_BYTES: 16 * 1024 ** 4, // largest file sent or received (16 TiB: no real limit; was 4 GiB)
     SIDES: ['left', 'right', 'top', 'bottom'],
 
     // Control message types (field `t`)
@@ -108,8 +108,8 @@
       KVM_RELEASE: 'kvm.release',
       KVM_HOME: 'kvm.home',
       KVM_LINK: 'kvm.link', // either {on}: mouse and keyboard sharing switched on/off (hotkey double-tap); the other side follows
-      KVM_LOCK: 'kvm.lock', // either {on}: the cursor is locked on the device it is on (shared/cursorlock.js); sent only while one drives the other
-      KVM_NEXT: 'kvm.next', // multi-device: {route, to, side, offset}: a device we drive reached an edge that leads to device `to` (docs/mesh.md)
+      KVM_LOCK: 'kvm.lock', // either {on}: the cursor is locked on the device it is on (TwinDesk/ui/shared/cursorlock.js); sent only while one drives the other
+      KVM_NEXT: 'kvm.next', // multi-device: {route, to, side, offset}: a device we drive reached an edge that leads to device `to` (../docs/mesh.md)
       K_MOVE: 'k.mm',
       K_DOWN: 'k.md',
       K_UP: 'k.mu',
@@ -125,10 +125,10 @@
       CLIP: 'clip',
       CLIP_REQUEST: 'clip.request',
       CLIP_POLICY: 'clip.policy', // either way: {accept, images} — whether this side applies clip (and clip.image) from the other
-      // The latest copy wins (shared/clipsync.js; Multi-device's clipboard for now): `clip` carries {ts, o}:
+      // The latest copy wins (TwinDesk/ui/shared/clipsync.js; Multi-device's clipboard for now): `clip` carries {ts, o}:
       // when the copy happened (a hybrid logical clock, ms) and on which device. An older item never replaces a newer one.
       CLIP_IMAGE: 'clip.image', // either way: {id, ts, o, w, h, png: base64} an image on the clipboard
-      // … one-to-one (shared/clipimage.js): {id, w, h, bytes, parts, shot?} then `parts` clip.image.part,
+      // … one-to-one (TwinDesk/ui/shared/clipimage.js): {id, w, h, bytes, parts, shot?} then `parts` clip.image.part,
       // sent only to a side whose clip.policy says images, never through Bluetooth; shot: a screenshot just taken
       CLIP_IMAGE_PART: 'clip.image.part', // either way {id, i, data (base64)}: piece i of the picture
       CLIP_LATEST: 'clip.latest', // either way, after welcome: {ts, o, kind: 'text'|'image'|'files'} what this side holds as the newest copy
@@ -220,7 +220,7 @@
       PHONE_SOUND_WANT: 'phone.sound.want', // computer->phone {on}: its sound here without wireless debugging (playback capture, Start on the phone), while adb can't carry it
       PHONE_SOUND: 'phone.sound', // phone->computer {codec: 'opus'|'pcm', p: [base64]}: 20 ms each (Opus packets, or 48 kHz stereo s16le)
       PHONE_SOUND_STATE: 'phone.sound.state', // phone->computer {on, waiting (for Start on the phone), error, codec}
-      // What plays on the phone, for the Overview's media controls (shared/nowplaying.js, NowPlaying.kt):
+      // What plays on the phone, for the Overview's media controls (TwinDesk/ui/shared/nowplaying.js, NowPlaying.kt):
       PHONE_MEDIA_WANT: 'phone.media.want', // computer->phone {on}: send phone.media (Audio › Media controls on Overview)
       PHONE_MEDIA: 'phone.media', // phone->computer {app, appName, title, artist, album, playing, duration, position, at, speed, next, prev, seek, art?} or {none, why?}; art (a data: URL) only when it changed
       PHONE_MEDIA_CTL: 'phone.media.ctl', // computer->phone {a: 'play'|'pause'|'toggle'|'next'|'prev'|'seek', pos?}
@@ -246,7 +246,7 @@
       ADB_ENABLE: 'adb.enable', // Mac->phone {on}: switch wireless debugging (needs canEnable)
       ADB_PAIR: 'adb.pair', // phone->computer {code, port?}: the code from "Pair device with pairing code", typed on the phone (port: its pairing port, 0 if unknown)
       ADB_BRIDGE: 'adb.bridge', // computer->phone {state, message}: how the computer's wireless debugging link is doing (off|missing|waitingWifi|needsPair|connecting|ready|error), viewed, camera {on, facing, error, virtual} (its camera running there, for its Camera page)
-      // A session through Bluetooth moves onto Wi-Fi for files and screens (shared/netlink.js): one
+      // A session through Bluetooth moves onto Wi-Fi for files and screens (src-tauri/src/transport): one
       // side hosts a network (Wi-Fi Direct group / Windows' legacy access point), the other joins
       // it, and the guest moves the session onto it (hello {resume}, below) without ending it.
       NET_CAPS: 'net.caps', // either {host, join, hotspot, band5?}: what this side can do (host = a network the other joins; band5 false = joins 2.4 GHz only)
@@ -295,11 +295,12 @@
       // fallback (the session ends only when both are gone).
     },
 
-    // Bluetooth LE, when the two aren't on one network (shared/blepipe.js): the host advertises this
-    // GATT service; a guest reads INFO (the host's beacon JSON), writes CTRL ({op: 'hello', id, name,
-    // os} | {op: 'open'} | {op: 'close'}; the host notifies {op: 'invite'} | {op: 'closed'}) and
-    // pipes the session's bytes: guest writes UP, host notifies DOWN. The session (TLS, pinned
-    // certificate, token) runs through that pipe unchanged, the host's side from 127.0.0.1.
+    // Bluetooth LE, when the two aren't on one network (src-tauri/src/transport/bt.rs): the host
+    // advertises this GATT service; a guest reads INFO (the host's beacon JSON), writes CTRL
+    // ({op: 'hello', id, name, os} | {op: 'open'} | {op: 'close'}; the host notifies {op: 'invite'}
+    // | {op: 'closed'}) and pipes the session's bytes: guest writes UP, host notifies DOWN. The
+    // session (TLS, pinned certificate, token) runs through that pipe unchanged, the host's side
+    // from 127.0.0.1.
     BLE: {
       SERVICE: 'b7f30001-2c4e-4d1a-9a57-3e8c2f6d0a91',
       INFO: 'b7f30002-2c4e-4d1a-9a57-3e8c2f6d0a91',

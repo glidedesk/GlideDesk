@@ -3,7 +3,7 @@
 // the mesh does with them.
 //
 // The page only exists once two devices are connected (`MeshView.visible`): with one, this app is
-// the two-device app and there is nothing multi-device to show (specs/001-multi-device-mesh,
+// the two-device app and there is nothing multi-device to show (../specs/001-multi-device-mesh,
 // FR-003). Everything it displays is worked out in `shared/mesh-view.js` and `shared/edges-ui.js`,
 // which are tested; this file only renders them and calls the commands.
 'use strict';

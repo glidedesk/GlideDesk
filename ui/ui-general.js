@@ -8,14 +8,14 @@ UI.tab({
   order: 100,
   title: 'General',
   color: 'linear-gradient(#aeaeb2, #636366)',
-  desc: '',
+  desc: 'How GlideDesk behaves on this computer.',
   bottom: true,
   badge: (s) => (s.firewall && s.firewall.ok === false && !s.firewall.checking ? 'warn' : ''),
   build(body) {
     const { el, api } = UI;
     const startup = UI.switch((v) => api.setStartup(v), { label: 'Run at startup' });
     const startupRow = UI.row('Run at startup', '', [startup]);
-    // Received files (shared/received.js): where files sent here and saved from a phone go.
+    // Received files (TwinDesk/ui/shared/received.js): where files sent here and saved from a phone go.
     const recvChange = UI.button('Change…', () => api.chooseReceivedFolder(), 'small');
     const recvReset = UI.button('Downloads', () => api.resetReceivedFolder(), 'small');
     const recvOpen = UI.button('Open', () => api.openReceivedFolder(), 'small');
@@ -66,7 +66,7 @@ UI.tab({
       media.update(s);
       const isWin = s.about && s.about.pc && s.about.pc.os && s.about.pc.os.toLowerCase().includes('win');
       const startLabel = isWin ? 'Start with Windows' : 'Start at login';
-      const labelEl = startupRow.querySelector('.name');
+      const labelEl = startupRow.querySelector('.label');
       if (labelEl) labelEl.textContent = startLabel;
       startup.set(!!s.startup);
       hudSw.set(s.app.hud);

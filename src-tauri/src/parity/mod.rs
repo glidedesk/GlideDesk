@@ -451,6 +451,8 @@ pub async fn choose_received_folder(state: State<'_, AppState>, app: AppHandle) 
         s.files.received_folder = picked.clone();
         s.files.received = picked.clone();
     }
+    // The receive pipeline lands files where the page says it will (`T008`).
+    crate::phone::apply_receive_settings(&app, &state);
     push_state(&app, &state);
     {
         let files = state.inner.read().files.clone();
@@ -488,6 +490,7 @@ pub fn reset_received_folder(state: State<'_, AppState>, app: AppHandle) -> Resu
         s.files.received_folder = String::new();
         s.files.received = dir.to_string_lossy().to_string();
     }
+    crate::phone::apply_receive_settings(&app, &state);
     push_state(&app, &state);
     {
         let files = state.inner.read().files.clone();
@@ -499,10 +502,39 @@ pub fn reset_received_folder(state: State<'_, AppState>, app: AppHandle) -> Resu
 #[tauri::command]
 pub fn set_mount(partial: serde_json::Value, state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     log::info!("[Mount] set_mount: {:?}", partial);
+    let on = partial.get("on").and_then(|v| v.as_bool());
     {
         let mut s = state.inner.write();
-        if let Some(on) = partial.get("on").and_then(|v| v.as_bool()) {
+        if let Some(on) = on {
             s.mount.on = on;
+        }
+    }
+    // Off means off: the switch is the whole tab's, and a drive that keeps answering after it was
+    // switched off is the same silent disagreement the row used to have (`linux/ipc.js` stops the
+    // drive on the same change).
+    if on == Some(false) {
+        if let Some(drive) = app.try_state::<std::sync::Arc<crate::phone::PhoneDrive>>() {
+            let drive = drive.inner().clone();
+            let st = state.inner().clone();
+            let handle = app.clone();
+            {
+                // The row says the drive is being taken down, so a second press cannot start a
+                // second take-down of the same volume and the page is not idle while it happens.
+                let mut s = state.inner.write();
+                if s.mount.mounted.is_empty() {
+                    s.mount.busy = String::new();
+                } else {
+                    s.mount.busy = "unmounting".to_string();
+                }
+            }
+            push_state(&app, &state);
+            tauri::async_runtime::spawn(async move {
+                log::info!("[Mount] Off: taking the drive down");
+                crate::phone::unmount_drive(&drive, &st, &handle).await;
+                push_state(&handle, &st);
+            });
+        } else {
+            log::warn!("[Mount] Off, but no drive state is registered to take down");
         }
     }
     push_state(&app, &state);
@@ -602,9 +634,9 @@ pub fn open_monitor(state: State<'_, AppState>, app: AppHandle) -> Result<(), St
     let _ = win.set_focus();
 
     {
-        let mut s = state.inner.write();
-        s.stream.state = "on".to_string();
-        s.stream.watching = true;
+        // `stream.state` is derived from `watching` in `snapshot()`, so this is the one thing
+        // to set: the window is up and we are watching.
+        state.inner.write().stream.watching = true;
     }
 
     // When the other computer lets us start it, ask for the picture now; its answer
@@ -654,11 +686,7 @@ pub(crate) fn stop_watching(state: &AppState, app: &AppHandle) {
             s.stream.state == "on",
         )
     };
-    {
-        let mut s = state.inner.write();
-        s.stream.state = "off".to_string();
-        s.stream.watching = false;
-    }
+    state.inner.write().stream.watching = false;
     if allowed && was_on {
         if let Some(net) = app.try_state::<NetworkManager>() {
             net.send_packet_sync(WireMessage {
@@ -710,9 +738,9 @@ pub fn set_remote(partial: serde_json::Value, state: State<'_, AppState>, app: A
     log::info!("[Monitor] set_remote: {:?}", partial);
     {
         let mut s = state.inner.write();
-        if let Some(active) = partial.get("active").and_then(|v| v.as_bool()) {
-            s.stream.state = if active { "active".to_string() } else { "off".to_string() };
-        }
+        // There is no `active` here: whether we are watching the other screen is `watching`,
+        // which `open_monitor`/`stop_watching` own. This command only carries the Remote
+        // page's own switches.
         if let Some(allow) = partial.get("allow").and_then(|v| v.as_bool()) {
             s.remote.allow = allow;
             if !allow {
@@ -786,8 +814,7 @@ pub fn set_pc_screen(mode: serde_json::Value, state: State<'_, AppState>, app: A
     }
     match wants_mode.as_deref() {
         Some(m @ ("mirror" | "extend" | "off")) => {
-            state.inner.write().pc_screen.mode = m.to_string();
-            crate::streaming::apply_sharing(m != "off", &state, &app);
+            crate::streaming::apply_sharing(Some(m), m != "off", &state, &app);
         }
         _ => {
             // Only a detail changed: Picture settings go straight to the capture
@@ -823,11 +850,34 @@ pub fn set_phone_remote(on: bool, state: State<'_, AppState>, app: AppHandle) ->
 // 6. NETWORK & FIREWALL
 // ==========================================
 
+/// What to report about the firewall: `(ok, message)`.
+///
+/// `active` is the system firewall being on, `verified` whether the platform could actually list the
+/// rules, and `allowed` whether one of them lets GlideDesk through. A firewall that is on and could
+/// not be inspected is **not** `ok`: the check this replaces answered `ok` for a machine nobody
+/// could reach, because it only asked whether the firewall was on.
+fn firewall_verdict(active: bool, verified: bool, allowed: bool) -> (bool, &'static str) {
+    if !active {
+        (true, "The firewall is off")
+    } else if verified && allowed {
+        (true, "The firewall is on and GlideDesk is allowed through")
+    } else {
+        (
+            false,
+            "The firewall is on and GlideDesk has no rule: add one, or this computer cannot be reached",
+        )
+    }
+}
+
 #[tauri::command]
 pub fn check_firewall(state: State<'_, AppState>, app: AppHandle) -> Result<serde_json::Value, String> {
     log::info!("[Firewall] Checking system firewall configuration");
     let mut active = false;
     let mut status = String::new();
+    // Whether a rule actually lets GlideDesk through. A firewall being on says nothing about
+    // that, which is why the check used to report `ok` for a machine nobody could reach.
+    let mut allowed = false;
+    let mut verified = false;
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
@@ -837,6 +887,14 @@ pub fn check_firewall(state: State<'_, AppState>, app: AppHandle) -> Result<serd
             let text = String::from_utf8_lossy(&o.stdout);
             active = text.contains("enabled");
             status = text.trim().to_string();
+        }
+        if let Ok(o) = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
+            .arg("--listapps")
+            .output()
+        {
+            let listed = String::from_utf8_lossy(&o.stdout);
+            allowed = listed.contains("GlideDesk") || listed.contains("com.glidedesk.desktop");
+            verified = true;
         }
     }
     #[cfg(target_os = "windows")]
@@ -849,17 +907,36 @@ pub fn check_firewall(state: State<'_, AppState>, app: AppHandle) -> Result<serd
             active = text.contains("ON");
             status = text.trim().to_string();
         }
+        if let Ok(o) = Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=all", "dir=in"])
+            .output()
+        {
+            let rules = String::from_utf8_lossy(&o.stdout);
+            allowed = rules.contains("GlideDesk");
+            verified = true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        status = "not inspected on this platform".to_string();
     }
     {
         let mut s = state.inner.write();
         s.firewall.checking = false;
-        s.firewall.ok = true;
-        s.firewall.message = if active {
-            "The firewall is on and GlideDesk is allowed through".to_string()
+        if cfg!(target_os = "linux") {
+            // Nothing was inspected, so there is no problem to report either way.
+            s.firewall.ok = true;
+            s.firewall.message = "This platform's firewall was not inspected".to_string();
         } else {
-            "The firewall is off".to_string()
+            let (ok, message) = firewall_verdict(active, verified, allowed);
+            s.firewall.ok = ok;
+            s.firewall.message = message.to_string();
+        }
+        s.firewall.error = if s.firewall.ok {
+            String::new()
+        } else {
+            s.firewall.message.clone()
         };
-        s.firewall.error = String::new();
     }
     push_state(&app, &state);
     Ok(serde_json::json!({
@@ -889,7 +966,13 @@ pub fn fix_firewall() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        return Ok(());
+        // There is no portable rule API here: the distribution owns the firewall. Reporting
+        // success told the page a rule had been added when nothing had changed.
+        return Err(
+            "GlideDesk does not drive this distribution's firewall. Allow the app's port with \
+             firewalld or ufw."
+                .to_string(),
+        );
     }
     #[allow(unreachable_code)]
     Ok(())
@@ -1115,16 +1198,9 @@ pub fn net_location() -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub fn net_join_hotspot(ssid: String, key: String) -> Result<(), String> {
     log::info!("[Network] Joining hotspot: ssid={}", ssid);
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("networksetup")
-            .args(["-setairportnetwork", "en0", &ssid, &key])
-            .spawn()
-            .map_err(|e| format!("Failed to join hotspot: {}", e))?;
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    Ok(())
+    // One implementation, in transport/wifi.rs. The old macOS-only copy fell through to
+    // `Ok(())` on Windows and Linux, so the page reported a join that never happened.
+    crate::transport::wifi::join(&ssid, &key)
 }
 
 /// What this computer can do about a direct network (host / join), and where it is.
@@ -1274,9 +1350,8 @@ pub async fn bt_scan(app: AppHandle, seconds: Option<u64>) -> Result<serde_json:
 }
 
 #[tauri::command]
-pub fn net_cancel(app: AppHandle) -> Result<(), String> {
+pub fn net_cancel(_app: AppHandle) -> Result<(), String> {
     log::info!("[Network] Cancelling pending network operation");
-    let _ = app.emit("net-state", serde_json::json!({ "state": "idle", "cancelled": true }));
     #[cfg(target_os = "windows")]
     {
         let output = Command::new("netsh").args(["wlan", "disconnect"]).output();
@@ -1318,9 +1393,8 @@ pub fn open_bluetooth_settings() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn cancel_drop(app: AppHandle) -> Result<(), String> {
+pub fn cancel_drop(_app: AppHandle) -> Result<(), String> {
     log::info!("[Files] File drop cancelled");
-    let _ = app.emit("drop-cancelled", ());
     Ok(())
 }
 

@@ -166,14 +166,25 @@ pub fn select_route_for_peer(
         });
     }
 
-    // 4. HTTP Chunked Fallback
+    // 4. HTTP Chunked Fallback — offered only when something is actually listening there.
+    // A candidate claiming `available: true` with no listener sends transfers into a dead
+    // port and the page has no way to tell.
+    let http_ok = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 47800)),
+        std::time::Duration::from_millis(120),
+    )
+    .is_ok();
     candidates.push(RouteCandidate {
         mode: RouteMode::HttpChunked,
         target_addr: Some("127.0.0.1".to_string()),
         port: Some(47800),
         usb_serial: None,
-        available: true,
-        reason: "Fallback WebSocket/HTTP chunked transport".to_string(),
+        available: http_ok,
+        reason: if http_ok {
+            "Fallback WebSocket/HTTP chunked transport".to_string()
+        } else {
+            "no listener on 127.0.0.1:47800".to_string()
+        },
     });
 
     RoutePicker::pick(&candidates)

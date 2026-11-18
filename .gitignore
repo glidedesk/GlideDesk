@@ -6,6 +6,12 @@ Thumbs.db
 .idea/
 .env
 
+# Agent/plugin scratch space: not part of this app, and the user asked for no plugin
+# content in the repository. (`.specify/` is deliberately not here — the Spec Kit
+# scripts and constitution are part of the project workflow.)
+.agents/
+.opencode/
+
 # Tauri & Rust build output
 src-tauri/target/
 src-tauri/gen/

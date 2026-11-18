@@ -1,7 +1,7 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // The phone's half of a multi-device desk: what it does with a handover, and with a pooled copy.
 //
-// A phone is a leaf here (specs/001-multi-device-mesh, FR-015): a computer can drive it and it can
+// A phone is a leaf here (../specs/001-multi-device-mesh, FR-015): a computer can drive it and it can
 // take control back, but it never relays a crossing to a third device. That is why this class has
 // no way to hand a pointer on and no way to dial anyone: the session it is on is the only one it
 // has, and the device holding the pointer talks to the next one itself.

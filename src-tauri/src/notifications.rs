@@ -110,7 +110,9 @@ fn cut(s: &str) -> String {
 }
 
 fn now_ms() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
+    // One clock for the whole app: `mesh/session.rs` already owns "milliseconds since the epoch",
+    // and a second copy here could only drift from it.
+    crate::mesh::session::now_ms()
 }
 
 /// GlideDesk's own notifications are never forwarded; they would only come back.

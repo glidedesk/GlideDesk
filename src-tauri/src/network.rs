@@ -25,6 +25,15 @@ pub const BEACON_INTERVAL: Duration = Duration::from_millis(2000);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(12000);
 
+/// A UDP socket bound to an arbitrary free port on every interface.
+///
+/// Two unrelated jobs needed one: `is_own_listen_addr` asks the routing table which source
+/// address this machine would use, and Wake-on-LAN broadcasts its magic packet. Both wrote
+/// `bind("0.0.0.0:0")` themselves, so the bind lives here once and a change lands in both.
+pub(crate) fn ephemeral_udp_socket() -> std::io::Result<std::net::UdpSocket> {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+}
+
 /// Would dialling `ip:port` reach this computer's own listening socket?
 ///
 /// Pairing with ourselves is not obviously wrong-looking: both ends of the socket
@@ -45,7 +54,7 @@ fn is_own_listen_addr(ip: &str, port: u16) -> bool {
         return true;
     }
     // And every address of ours: ask the routing table which source it would use.
-    std::net::UdpSocket::bind("0.0.0.0:0")
+    ephemeral_udp_socket()
         .ok()
         .and_then(|s| {
             // UDP `connect` sends nothing; it only picks the route.
@@ -54,6 +63,24 @@ fn is_own_listen_addr(ip: &str, port: u16) -> bool {
         })
         .map(|local| local.ip() == target)
         .unwrap_or(false)
+}
+
+/// Parse the address a dial was made to, or say why it is not one.
+///
+/// The old code fell back to `0.0.0.0:0`, which every later comparison would miss and which
+/// made the session untraceable back to the device the person named. If the address cannot be
+/// turned into a host and port after a connection was made to it, that is worth an error, not a
+/// silent placeholder.
+fn resolve_dial_addr(target_addr: &str) -> Result<std::net::SocketAddr, String> {
+    let bare = target_addr
+        .trim_start_matches("ws://")
+        .trim_start_matches("wss://");
+    bare.parse::<std::net::SocketAddr>()
+        .or_else(|_| {
+            let host = bare.split(':').next().unwrap_or(bare);
+            format!("{}:{}", host, DEFAULT_PORT).parse::<std::net::SocketAddr>()
+        })
+        .map_err(|_| format!("Cannot work out the host and port of {}", target_addr))
 }
 
 /// Pointer-motion coalescing.
@@ -85,6 +112,81 @@ fn same_peer_id(a: &str, b: &str) -> bool {
             .to_lowercase()
     }
     a.eq_ignore_ascii_case(b) || norm(a) == norm(b)
+}
+
+/// Which pipeline a phone `file.*` packet belongs to.
+///
+/// The decision is a pure function of the type so it can be tested without an app handle: a whole
+/// family of packets once reached the dispatcher's `_ =>` and nothing said so (**T089**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FileRoute {
+    /// `file.offer`, `file.chunk`, `file.end`: bytes landing on this computer.
+    Receive,
+    /// `file.accept`, `file.refuse`, `file.done`: this computer's answers about what it offered.
+    Send,
+    /// `file.cancel`: either side may cancel, and neither pipeline knows which side holds it.
+    Both,
+    /// `file.pull`: fast files, which this build does not serve.
+    Pull,
+    /// Not a phone file packet.
+    No,
+}
+
+pub fn file_route(t: &str) -> FileRoute {
+    match t {
+        "file.offer" | "file.chunk" | "file.end" => FileRoute::Receive,
+        "file.accept" | "file.refuse" | "file.done" => FileRoute::Send,
+        "file.cancel" => FileRoute::Both,
+        "file.pull" => FileRoute::Pull,
+        _ => FileRoute::No,
+    }
+}
+
+/// The answer to a `file.pull` this build cannot serve (`Files.kt` falls back to `file.offer`).
+///
+/// Answering beats silence: a sender waiting for a stream that never opens has no way to tell a
+/// slow start from a refusal.
+pub fn file_pull_refusal(pkt: &WireMessage) -> WireMessage {
+    WireMessage {
+        t: "file.pull".to_string(),
+        id: pkt.id.clone(),
+        failed: Some(true),
+        ..Default::default()
+    }
+}
+
+/// The debug line for a packet no arm answered. One function because the type name in it is what
+/// diagnoses a missing family, and a test asserts on the exact sentence (`SC-006`).
+pub fn unhandled_packet_line(t: &str) -> String {
+    format!("[Wire] {} was not handled", t)
+}
+
+/// The hub answers arm: the page sees every answer, and the Rust broker gets the one it asked for.
+///
+/// `claim` and `emit` are given the same packet, in that order, because claiming an answer must
+/// never take it off the page: a listing the mount asked for is also a listing a page may be
+/// waiting on, and the reference forwards every answer to its windows
+/// (`a_claimed_answer_is_still_forwarded_to_the_page`).
+pub(crate) fn route_hub_answer(
+    pkt: &WireMessage,
+    claim: impl FnOnce(&WireMessage) -> bool,
+    emit: impl FnOnce(serde_json::Value),
+) {
+    claim(pkt);
+    if let Ok(value) = serde_json::to_value(pkt) {
+        emit(value);
+    }
+}
+
+/// Hand a hub answer to the broker, if one is managed and somebody is waiting for this key.
+///
+/// One function for both arms that can answer a Rust waiter: the hub answers above, and the
+/// phone's `files.done` (a batch's end, which is how a PUT on the mounted drive learns it landed).
+fn claim_hub_answer(app: &AppHandle, pkt: &WireMessage) -> bool {
+    match app.try_state::<Arc<crate::phone::broker::HubBroker>>() {
+        Some(broker) => broker.deliver(pkt).is_some(),
+        None => false,
+    }
 }
 
 pub fn current_os() -> &'static str {
@@ -373,22 +475,33 @@ pub struct WireRosterMember {
     pub os: Option<String>,
 }
 
+/// The `files` key carries two unrelated payloads, because two features share the name:
+/// a `files.batch` lists file names, while the phone's `hub.state` reports that capability as
+/// `{perm, …}`. Parsing it as whichever shape arrived keeps one field instead of inventing a
+/// second spelling the phone would have to match.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FilesField {
+    Names(Vec<String>),
+    Hub(serde_json::Value),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireMessage {
     pub t: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<i32>,           // Fast file transfer capability (fx2)
     /// The sender speaks the multi-device mesh (`hello`, `welcome`): it understands pooled stamps
     /// and addressed mesh messages, so it can be sent them and asked to relay.
@@ -400,18 +513,33 @@ pub struct WireMessage {
     pub mesh: Option<bool>,
 
     // Mesh Pooling Stamps (Pool)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub o: Option<String>,         // Origin device id
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,            // Origin sequence number
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub d: Option<Vec<String>>,    // Direct links of the origin
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h: Option<u32>,            // Hop count
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,    // Targeted device ID (e.g. phone remote)
 
-    // Multi-device mesh fields (docs/mesh.md, specs/001-multi-device-mesh/contracts/wire.md).
+    // The phone's `hub.state` answer (`Hub.kt sendState`): one object per capability, each
+    // carrying the phone's own `perm`, plus the Bluetooth picture and whether it may draw
+    // overlays. Kept as raw values so a phone that grows a field is understood instead of
+    // silently truncated — `UI.hubReady` reads `perm[what].perm` and nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens: Option<bool>,
+
+    // Multi-device mesh fields (../docs/mesh.md, ../specs/001-multi-device-mesh/contracts/wire.md).
     // All optional, and only emitted while two or more devices are connected: with one device the
     // wire must be exactly what it was before the mesh (`mesh::strip_if_dormant` enforces it).
     /// This handover's number, monotonic per machine. Absent means the oldest possible route.
@@ -432,7 +560,9 @@ pub struct WireMessage {
     /// The peer's roster revision, so a stale update is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reckon: Option<u64>,
-    /// Why a `kvm.refuse` was sent: `not_allowed`, `busy`, `not_connected`, `not_ready`.
+    /// Why a `kvm.refuse` was sent (`not_allowed`, `busy`, `not_connected`, `not_ready`), or why a
+    /// `file.refuse` refused an offer (`not_allowed`, `too_big`, `bad_message`, `not_expected`,
+    /// `cancelled`). Shown on the page as the reason, never invented by this side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// A `mesh.roster`: the sender's direct links, as device ids.
@@ -444,195 +574,270 @@ pub struct WireMessage {
     pub members: Option<Vec<WireRosterMember>>,
 
     // Input / KVM fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dx: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dy: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vk: Option<u32>,
-    // Key layout: `ch` is what the key types here, `tx` non-Latin
-    // text, `im` the input method's language. All optional: older peers omit them.
-    #[serde(default)]
+    /// What this key types on the sender's layout (`ch`) and the language of the input method it
+    /// is typed through (`im`), both read by `inject_key`.
+    ///
+    /// Receive-only in this build: the reference tags each key it captures from a helper that
+    /// reports the layout (`shared/keylayout.js` `KeyLayout.tag`), and nothing here does — there
+    /// is no helper on the capture side, so every key travels as its physical place and the other
+    /// computer types it with its own layout, which is exactly what a peer that sends no `ch`
+    /// gets. `tx` (the letter another alphabet's key types, typed as it is) is not understood at
+    /// all, so it is not a field here: it lands in `extra` and is ignored like any unknown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ch: Option<String>,
-    #[serde(default)]
-    pub tx: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub im: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mods: Option<u32>,
     /// Where along the screen edge the other computer's pointer entered, 0..1.
     /// Older peers omit it; the pointer then starts in the middle of the edge.
-    #[serde(default, rename = "edgeAt")]
+    #[serde(default, rename = "edgeAt", skip_serializing_if = "Option::is_none")]
     pub edge_at: Option<f64>,
     /// The sending computer's whole desktop size, in the units its pointer
     /// works in. Sent with `hello`, `welcome` and `kvm.layout`, so the other
     /// side can scale motion to its own screen instead of moving 1:1. Older
     /// peers omit both fields and get the old 1:1 behaviour.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sw: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sh: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smooth: Option<bool>,
 
     // Clipboard text & image fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub png: Option<String>,       // Base64 PNG picture
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
 
     // Chat / Messages fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(rename = "appName", default)]
+    #[serde(rename = "appName", default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<bool>,
-    #[serde(default)]
-    pub items: Option<Vec<crate::state::ChatItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<serde_json::Value>,
 
     // Notification fields: a notification on the sender (`notif`) and whether the
     // receiver wants ours (`notif.policy`). Older peers omit all of them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept: Option<bool>,
 
     // Wake-on-LAN fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macs: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
     // Terminal fields: `user` is the login name on the sending computer and `ssh`
     // the public key it offers so the receiver can let it in. Older peers omit both.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
 
     // Media & Device Action fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<u64>,
 
     // ReZume Shelf fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rezume_item: Option<crate::state::RezumeItem>,
 
     // TLS Certificate Fingerprint
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 
-    // File transfer protocol fields
-    #[serde(default)]
-    pub files: Option<Vec<String>>,
-    #[serde(rename = "batchId", default)]
+    // File transfer protocol fields. `files` is shared with the phone's `hub.state`
+    // capability object, so it is parsed as whichever shape arrived — see `FilesField`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesField>,
+    #[serde(rename = "batchId", default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    #[serde(rename = "fileId", default)]
+    #[serde(rename = "fileId", default, skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
-    #[serde(rename = "batchFiles", default)]
+    #[serde(rename = "batchFiles", default, skip_serializing_if = "Option::is_none")]
     pub batch_files: Option<Vec<WireFileItem>>,
 
     // Shared folder announcement: which folder, on which port, behind which token.
-    #[serde(rename = "sharedFolder", default)]
+    #[serde(rename = "sharedFolder", default, skip_serializing_if = "Option::is_none")]
     pub shared_folder: Option<WireShareFolder>,
-    #[serde(rename = "totalBytes", default)]
+    #[serde(rename = "totalBytes", default, skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
-    #[serde(default)]
+
+    /// Keys this build does not name.
+    ///
+    /// The phone's hub protocol asks for things by name — `sms.thread`'s `n`, `fs.list`'s
+    /// `path`, `fs.save`'s `paths`, a call's `number` — and the desktop is a relay for them.
+    /// Keeping unknown keys means a newer companion keeps working without a desktop release,
+    /// the same reason `hub.perm` is stored raw instead of as a struct.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub len: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
-    #[serde(rename = "sha256Chunk", default)]
+    #[serde(rename = "sha256Chunk", default, skip_serializing_if = "Option::is_none")]
     pub sha256_chunk: Option<String>,
-    #[serde(rename = "sha256Total", default)]
+    #[serde(rename = "sha256Total", default, skip_serializing_if = "Option::is_none")]
     pub sha256_total: Option<String>,
 
+    // The phone's `file.*` transfer family (`../specs/003-mount-without-adb/contracts/wire-file.md`).
+    // Every field is optional and already sent by the shipped companion (`Files.kt`,
+    // `FsBrowse.kt`), so a `files.*` packet is unchanged: `batch` and `batchId` are different
+    // names on purpose, because they belong to two different families that share this envelope.
+    /// Bytes a `file.offer` declares; every chunk is checked against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Where a `file.offer` should land: `send`, `paste` and `rezume` are accepted here;
+    /// `point`, `release` and `drag` need the pointer-drag receivers this build does not have and
+    /// are refused with a reason rather than dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop: Option<String>,
+    /// A file's path inside its batch's top folder (`Photos/2024/a.jpg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel: Option<String>,
+    /// The batch a `file.offer` belongs to; the receiver's `files.done` names the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    /// A hub packet's folder — `fs.list`, `fs.save`, `fs.expect` — which the phone echoes back,
+    /// so it is also the key a Rust waiter correlates on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The `ref` a `fs.do` carried, which the phone echoes in its `fs.done` (`FsBrowse.kt:60`).
+    ///
+    /// Typed for the same reason as `path`: it is the key a Rust waiter correlates a folder action
+    /// on (`phone/broker.rs`), and two deletes in one folder cannot be told apart by their path.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub ref_: Option<String>,
+    /// The first batch's id, when this is the rest of a paused or cut-off send. Accepted and
+    /// ignored here: this build has no outbox, and refusing it would lose the other side's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cont: Option<String>,
+    /// The whole file's digest, on `file.end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// A `file.chunk`'s position, from 0, strictly increasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// A file's place in its batch and how many files the batch holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// `file.done`'s and `files.done`'s verdict, and `fs.done`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// The sentence a failed transfer or folder action carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Where a completed batch landed, as the receiving side names it.
+    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+    pub where_to: Option<String>,
+    /// A `file.pull` this build cannot serve (no fast files): answered with `failed: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
+    /// A `file.cancel` that is a pause, not a cancel: the batch ends quietly and no `files.done`
+    /// follows (reference `linux/filerecv.js:54`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<bool>,
+
     // Media & Screen streaming fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_bytes: Option<Vec<u8>>,
     /// One packet of the sender's sound, base64 48 kHz stereo float32.
-    #[serde(rename = "audioB64", default)]
+    #[serde(rename = "audioB64", default, skip_serializing_if = "Option::is_none")]
     pub audio_b64: Option<String>,
-    #[serde(rename = "audioRate", default)]
+    #[serde(rename = "audioRate", default, skip_serializing_if = "Option::is_none")]
     pub audio_rate: Option<u32>,
-    #[serde(rename = "audioChs", default)]
+    #[serde(rename = "audioChs", default, skip_serializing_if = "Option::is_none")]
     pub audio_chs: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_png: Option<Vec<u8>>,
     /// One screen frame, ready for `img.src` ("data:image/jpeg;base64,…"). Much
     /// smaller than `frame_png`, which is only kept for older peers.
-    #[serde(rename = "frameB64", default)]
+    #[serde(rename = "frameB64", default, skip_serializing_if = "Option::is_none")]
     pub frame_b64: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
 
     // Screen sharing state (screen.state / screen.ctl)
     /// mirror | extend | off
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Whether the sharing computer lets the other one start and switch it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<bool>,
     /// The modes the sharing computer can be switched to.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modes: Option<Vec<String>>,
 
     // Pairing & Layout fields
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    #[serde(rename = "macId", default)]
+    #[serde(rename = "macId", default, skip_serializing_if = "Option::is_none")]
     pub mac_id: Option<String>,
-    #[serde(rename = "macName", default)]
+    #[serde(rename = "macName", default, skip_serializing_if = "Option::is_none")]
     pub mac_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
 
     // Apps fields: `apps.want` asks the other computer for its installed apps,
     // `apps.list` carries them back, and `apps.launch` asks it to open one by id.
     // Older peers omit the list and get the older behaviour.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<Vec<crate::state::AppEntry>>,
-    #[serde(rename = "pcSide", default)]
+    #[serde(rename = "pcSide", default, skip_serializing_if = "Option::is_none")]
     pub pc_side: Option<String>,
 }
 
@@ -667,6 +872,11 @@ impl Default for WireMessage {
             d: None,
             h: None,
             target: None,
+            calls: None,
+            messages: None,
+            media: None,
+            bt: None,
+            opens: None,
             route: None,
             to: None,
             mouse: None,
@@ -683,7 +893,6 @@ impl Default for WireMessage {
             code: None,
             vk: None,
             ch: None,
-            tx: None,
             im: None,
             mods: None,
             edge_at: None,
@@ -725,11 +934,28 @@ impl Default for WireMessage {
             batch_files: None,
             shared_folder: None,
             total_bytes: None,
+            extra: serde_json::Map::new(),
             offset: None,
             len: None,
             data: None,
             sha256_chunk: None,
             sha256_total: None,
+            size: None,
+            drop: None,
+            rel: None,
+            batch: None,
+            path: None,
+            ref_: None,
+            cont: None,
+            sha256: None,
+            seq: None,
+            index: None,
+            count: None,
+            ok: None,
+            error: None,
+            where_to: None,
+            failed: None,
+            pause: None,
             commit: None,
             nonce: None,
             token: None,
@@ -928,17 +1154,26 @@ impl DiscoveryService {
                     match msg.t.as_str() {
                         "beacon" => {
                             if let (Some(id), Some(name)) = (msg.id, msg.name) {
-                                log::info!("[Discovery] Discovered nearby peer '{}' ({}) at {}:{:?}", name, msg.os.as_deref().unwrap_or("unknown"), src_addr.ip(), msg.port);
+                                let os = msg.os.unwrap_or_else(|| "unknown".to_string());
+                                let address = src_addr.ip().to_string();
+                                let port = msg.port.or(Some(DEFAULT_PORT));
                                 let peer = PeerInfo {
                                     id,
-                                    name,
-                                    os: msg.os.unwrap_or_else(|| "unknown".to_string()),
-                                    address: Some(src_addr.ip().to_string()),
-                                    port: msg.port.or(Some(DEFAULT_PORT)),
+                                    name: name.clone(),
+                                    os: os.clone(),
+                                    address: Some(address.clone()),
+                                    port,
                                     last_seen: None,
                                     invited: None,
                                 };
+                                // Only when the roster really changed. Every device on the network
+                                // beacons twice every two seconds (the broadcast address and the
+                                // subnet one), and logging each one wrote about a line a second
+                                // forever: the events the log is read for ended up buried. It did —
+                                // a `[Mesh] Clip text … applied` line sat three screens of
+                                // `Discovered nearby peer` away from the tail this run was reading.
                                 if self.state.update_found_peer(peer) {
+                                    log::info!("[Discovery] Discovered nearby peer '{}' ({}) at {}:{:?}", name, os, address, port);
                                     let snap = self.state.snapshot();
                                     let _ = self.app.emit("state-change", &snap);
                                 }
@@ -1085,28 +1320,134 @@ pub fn addressed_to_local(pkt: &WireMessage, local_id: &str, local_addrs: &[Stri
 /// `kvm.take` and `kvm.next` are deliberately absent: they name the device they are for, and that
 /// device is not the partner yet.
 pub fn is_input_packet(t: &str) -> bool {
-    matches!(
-        t,
+    input_packet_flags(t).map(|f| f.is_input).unwrap_or(false)
+}
+
+/// What a packet type is, in the one table the two predicates share.
+#[derive(Debug, Clone, Copy)]
+struct InputPacketFlags {
+    /// Carries live input or a handover, so it belongs to the device holding the pointer.
+    is_input: bool,
+    /// Named for one device: this one, or nobody.
+    single_target: bool,
+}
+
+/// The one table of input and handover packet types.
+///
+/// `is_input_packet` and `is_single_target` were two hand-written lists that had drifted: a type
+/// could be "input" but not "single target" (or the reverse) and nothing noticed. Everything that
+/// belongs to either is classified here once.
+fn input_packet_flags(t: &str) -> Option<InputPacketFlags> {
+    use InputPacketFlags as F;
+    Some(match t {
+        // Live input that is not a handover.
+        "k.gesture" | "k.caps" | "kvm.caps" | "kvm.lock" => F {
+            is_input: true,
+            single_target: false,
+        },
+        // Handover packets named for one device, but not themselves live input.
+        "kvm.take" | "kvm.next" => F {
+            is_input: false,
+            single_target: true,
+        },
+        // Live input and a handover: the pointer, the keyboard, and the messages that end a take.
         "k.mm" | "remote.mm"
-            | "k.md"
-            | "remote.md"
-            | "k.mu"
-            | "remote.mu"
-            | "k.wh"
-            | "remote.wh"
-            | "k.kd"
-            | "remote.kd"
-            | "k.ku"
-            | "remote.ku"
-            | "k.gesture"
-            | "k.caps"
-            | "kvm.caps"
-            | "kvm.lock"
-            | "kvm.home"
-            | "kvm.release"
-            | "kvm.accept"
-            | "kvm.refuse"
-    )
+        | "k.md" | "remote.md"
+        | "k.mu" | "remote.mu"
+        | "k.wh" | "remote.wh"
+        | "k.kd" | "remote.kd"
+        | "k.ku" | "remote.ku"
+        | "kvm.home" | "kvm.release" | "kvm.accept" | "kvm.refuse" => F {
+            is_input: true,
+            single_target: true,
+        },
+        _ => return None,
+    })
+}
+
+/// Whether the mesh stamps a packet carries survive to the wire.
+///
+/// Two questions are not the same one. "Is this a multi-device desk" is about how many devices are
+/// connected; "will the other app read these fields" is about what that app announced in its
+/// `hello`. The two-computer desk — the shape this app is mostly used in — answers no and yes, and
+/// treating it as legacy stripped the `route` from every handover (`T079`).
+fn wire_keeps_mesh_stamps(mesh_active: bool, any_peer_speaks_mesh: bool) -> bool {
+    mesh_active || any_peer_speaks_mesh
+}
+
+/// Set when a handover is accepted, cleared by the first movement that arrives for it.
+///
+/// One INFO line per handover, not one per packet: when pointer travel looks wrong the
+/// first thing to check is that movement arrives at all and where it lands, and that is
+/// invisible in the field today. The send side already reports its count (`[link]`).
+static FIRST_MOVE_SINCE_TAKE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Packet types a peer may send before it has proved it is paired.
+///
+/// Everything else is refused until `authenticate_peer` succeeds. Keep this list to the
+/// handshake alone: adding a control packet here re-opens the hole the default-deny arm
+/// in the receive loop exists to close.
+pub fn auth_exempt(t: &str) -> bool {
+    matches!(t, "hello" | "welcome")
+}
+
+/// What a just-checked `hello`/`welcome` earns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handshake {
+    /// The peer proved itself: a `hello` is answered with our `welcome`, a `welcome` needs no
+    /// answer because the dial we sent is already proved to us by the certificate we pinned.
+    Accept { answer_welcome: bool },
+    /// Nothing proved the peer. Say so and do nothing else.
+    Refuse,
+}
+
+/// Decide what to do with a `hello`/`welcome` once its token has been checked.
+///
+/// A `welcome` carries no token by design — it answers a dial that already proved this side to
+/// the other one — so the dialling side has to trust it on the pinned certificate alone. That
+/// makes *sending* a welcome an act of trust, and it may only follow a `hello` whose token
+/// matched. The host used to send one anyway: on 2026-11-17 the Windows PC's `pairs.json` had a
+/// byte-order mark (`T076`), every hello failed the token check, and the PC still answered each
+/// one with a `welcome`. It logged `0` sessions and dropped 892 packets while the Mac showed
+/// `Session with vasanth (win) added; 1 device(s) connected` — a link that looked up on one side
+/// and did nothing on the other.
+pub fn handshake(kind: &str, authenticated: bool) -> Handshake {
+    if !authenticated {
+        return Handshake::Refuse;
+    }
+    Handshake::Accept {
+        answer_welcome: kind == "hello",
+    }
+}
+
+/// Whether one message is small enough to be read at all.
+///
+/// `protocol::MAX_PAYLOAD` is declared in three places and was read by none: a peer could send a
+/// single message of any size and this side would buffer and parse it. The socket library's own
+/// default (64 MiB) is not the protocol's limit, so the frame is refused here, before the parse.
+fn payload_fits(len: usize, kind: &str, peer: &std::net::SocketAddr) -> bool {
+    if len <= crate::protocol::MAX_PAYLOAD {
+        return true;
+    }
+    log::warn!(
+        "[Net] Refusing a {} byte {} message from {}: over the {} byte limit",
+        len,
+        kind,
+        peer,
+        crate::protocol::MAX_PAYLOAD
+    );
+    false
+}
+
+/// Whether pointer input arriving from a peer may be injected here.
+///
+/// The keyboard handler has always required this; the mouse handlers did not, so a paired
+/// peer could move the pointer, click and scroll on this machine with mouse sharing off and
+/// while this machine was not being driven.
+fn mouse_accepted(state: &crate::state::AppState) -> bool {
+    let s = state.inner.read();
+    s.kvm.mouse && s.kvm.linked && s.kvm.be_driven
 }
 
 /// Types that carry input or a handover for exactly one device: this one, or nobody.
@@ -1114,27 +1455,7 @@ pub fn is_input_packet(t: &str) -> bool {
 /// With two devices the distinction is invisible, because the only session is also the target. With
 /// three it is the difference between "the laptop takes the pointer" and "every device tries to".
 fn is_single_target(t: &str) -> bool {
-    matches!(
-        t,
-        "kvm.take"
-            | "kvm.accept"
-            | "kvm.refuse"
-            | "kvm.release"
-            | "kvm.next"
-            | "kvm.home"
-            | "k.mm"
-            | "remote.mm"
-            | "k.md"
-            | "remote.md"
-            | "k.mu"
-            | "remote.mu"
-            | "k.wh"
-            | "remote.wh"
-            | "k.kd"
-            | "remote.kd"
-            | "k.ku"
-            | "remote.ku"
-    )
+    input_packet_flags(t).map(|f| f.single_target).unwrap_or(false)
 }
 
 /// Receiver-side guard for `files.*` packets.
@@ -1515,6 +1836,9 @@ impl MeshServer {
                             tracker.record_ping();
                             match msg {
                                 Message::Text(txt) => {
+                                    if !payload_fits(txt.len(), "text", &peer_addr) {
+                                        break;
+                                    }
                                     if let Ok(pkt) = serde_json::from_str::<WireMessage>(&txt) {
                                         let is_bye = pkt.t == "bye";
                                         Self::dispatch_incoming(
@@ -1537,6 +1861,9 @@ impl MeshServer {
                                     }
                                 }
                                 Message::Binary(bin) => {
+                                    if !payload_fits(bin.len(), "binary", &peer_addr) {
+                                        break;
+                                    }
                                     if let Ok(pkt) = serde_json::from_slice::<WireMessage>(&bin) {
                                         let is_bye = pkt.t == "bye";
                                         Self::dispatch_incoming(
@@ -1571,6 +1898,9 @@ impl MeshServer {
             }
         }
 
+        // Read before the removal: `remove_client` puts the desk back home when the device that
+        // held the role is the one that left, so the release below must know what we were doing.
+        let was_driving = state.inner.read().input == "driving";
         let recorded_peer_id = peer_id_holder.read().clone();
         {
             let mut guard = active_clients.write();
@@ -1589,8 +1919,9 @@ impl MeshServer {
             net.set_audio_accept(false);
         }
         crate::media::bridge::apply_audio(&app, &state);
-        let was_driving = state.inner.read().input == "driving";
-        state.set_where_input("home");
+        // `remove_client` already sends the pointer home, and only when the device that held the
+        // role is the one that left. Overriding it here took the pointer home even while another
+        // device still drove the desk.
         crate::kvm::NativeInputInjector::release_all_keys();
         if was_driving {
             crate::kvm::NativeInputInjector::recenter_local_cursor();
@@ -1724,6 +2055,9 @@ impl MeshServer {
             let layout_sync = WireMessage {
                 t: "kvm.layout".to_string(),
                 v: Some(1),
+                // The receiver tie-breaks two devices that claim the same edge on the smaller
+                // id. Without a sender id that comparison saw "" and the peer always won.
+                o: Some(local_id.to_string()),
                 side: Some(side.clone()),
                 pc_side: Some(side),
                 sw: Some(sw),
@@ -1769,6 +2103,53 @@ impl MeshServer {
         local_name: &str,
         tls_fingerprint: &str,
     ) {
+        // The phone's file family is answered first and by its own pipelines
+        // (`../specs/003-mount-without-adb/contracts/wire-file.md`). Left to the big match below
+        // it fell into `_ =>` and a Save from Phone files did nothing at all (**T089**).
+        match file_route(pkt.t.as_str()) {
+            FileRoute::Receive => {
+                match app.try_state::<Arc<crate::phone::filein::FileIn>>() {
+                    Some(filein) => {
+                        filein.handle(pkt);
+                    }
+                    None => log::warn!(
+                        "[File] {} arrived before the receive pipeline was ready",
+                        pkt.t
+                    ),
+                }
+                return;
+            }
+            FileRoute::Send => {
+                match app.try_state::<Arc<crate::phone::fileout::FileOut>>() {
+                    Some(fileout) => {
+                        fileout.handle(pkt);
+                    }
+                    None => log::warn!(
+                        "[File] {} arrived before the send pipeline was ready",
+                        pkt.t
+                    ),
+                }
+                return;
+            }
+            // Either side may cancel: the receive pipeline drops its part file, the send pipeline
+            // stops reading. Both are told, because neither knows which one holds the file.
+            FileRoute::Both => {
+                if let Some(filein) = app.try_state::<Arc<crate::phone::filein::FileIn>>() {
+                    filein.handle(pkt);
+                }
+                if let Some(fileout) = app.try_state::<Arc<crate::phone::fileout::FileOut>>() {
+                    fileout.handle(pkt);
+                }
+                return;
+            }
+            // Fast files: this build never advertises `fx`, so a pull is answered "send it the
+            // usual way" instead of leaving the sender waiting.
+            FileRoute::Pull => {
+                let _ = out_tx.send(file_pull_refusal(pkt)).await;
+                return;
+            }
+            FileRoute::No => {}
+        }
         match pkt.t.as_str() {
             "pair.start" => {
                 log::info!("[Pairing] Received pair.start from {:?}", pkt.name);
@@ -2041,6 +2422,7 @@ impl MeshServer {
                             let sync = WireMessage {
                                 t: "kvm.layout".to_string(),
                                 v: Some(1),
+                                o: Some(local_id.to_string()),
                                 side: Some(new_side.to_string()),
                                 pc_side: Some(new_side.to_string()),
                                 sw: Some(sw),
@@ -2290,21 +2672,26 @@ impl MeshServer {
                         // Say where we stand, so the other page stops waiting.
                         crate::streaming::announce_screen_state(state, app);
                     } else {
-                        if want_on {
-                            if let Some(ref mode) = pkt.mode {
-                                if mode == "mirror" || mode == "extend" {
-                                    state.inner.write().pc_screen.mode = mode.clone();
-                                }
-                            }
-                        }
-                        crate::streaming::apply_sharing(want_on, state, app);
+                        crate::streaming::apply_sharing(pkt.mode.as_deref(), want_on, state, app);
                     }
                 }
             }
+            // Default deny: anything that is not the handshake itself needs a peer that has
+            // proved it is paired. The old shape listed ~40 types and dropped them when the
+            // link was unauthenticated, which left every unlisted type — including six
+            // kvm.* control packets — implicitly allowed.
+            _ if !auth_exempt(&pkt.t) && !*authenticated.read() => {
+                log::warn!(
+                    "[Auth] Dropping unauthenticated packet '{}' from {}",
+                    pkt.t,
+                    peer_addr
+                );
+            }
             "hello" | "welcome" => {
-                if let Some(ref pid) = pkt.id {
-                    *peer_id_holder.write() = Some(pid.clone());
-                }
+                // Identity is recorded only after the token proves it, below. Recording it here
+                // let an unauthenticated hello dictate the id later used by take/chain routing
+                // and by the roster, so "who is driving me" could be forged before any
+                // credential was checked.
 
                 // Verify authorization strictly via pairing token. Each paired device holds its
                 // own secret, so a desk with several screens does not depend on which one paired
@@ -2327,6 +2714,38 @@ impl MeshServer {
                 });
                 let is_auth = matched_peer.is_some();
 
+                // Refuse before doing anything else, and never answer: a `welcome` we send is
+                // trusted by the caller on its pinned certificate alone, so answering a hello
+                // whose token failed is what made one side report a session the other had
+                // already refused (`handshake`).
+                if handshake(&pkt.t, is_auth) == Handshake::Refuse {
+                    log::warn!(
+                        "[Auth] Unauthenticated {} from {} ({:?}) - not adding client",
+                        pkt.t,
+                        peer_addr,
+                        pkt.id
+                    );
+                    if pkt.t == "hello" {
+                        let name = pkt
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| peer_addr.ip().to_string());
+                        let text = crate::mesh::refusal_text("auth", &name);
+                        let _ = out_tx
+                            .send(WireMessage {
+                                t: "mesh.refused".to_string(),
+                                v: Some(1),
+                                why: Some("auth".to_string()),
+                                name: Some(name),
+                                message: Some(text),
+                                ..Default::default()
+                            })
+                            .await;
+                    }
+                    return;
+                }
+
+                // Only an authenticated handshake reaches here: the refusal above returned.
                 if is_auth {
                     *authenticated.write() = true;
                     // The token proved an identity, and that identity is what the session is
@@ -2420,8 +2839,6 @@ impl MeshServer {
                         let snap = state.snapshot();
                         let _ = app.emit("state-change", &snap);
                     }
-                } else {
-                    log::warn!("[Auth] Unauthenticated hello/welcome from {} ({:?}) - not adding client", peer_addr, pkt.id);
                 }
 
                 if desk_full {
@@ -2454,11 +2871,9 @@ impl MeshServer {
                 if pkt.t == "hello" {
                     // Prove who we are as well: the peer checks this token against the pairing
                     // it stored, the same way we checked theirs. The token is the one shared with
-                    // *this* device: with several paired, the primary pair's would be refused.
-                    let our_token = matched_peer
-                        .as_deref()
-                        .and_then(|id| state.token_for(id))
-                        .or_else(|| state.inner.read().paired.as_ref().and_then(|p| p.token.clone()));
+                    // *this* device: with several paired, the primary pair's would be refused,
+                    // so there is deliberately no fallback to `state.paired`.
+                    let our_token = matched_peer.as_deref().and_then(|id| state.token_for(id));
                     let (welcome_w, welcome_h) = crate::kvm::virtual_desktop_size();
                     let welcome = WireMessage {
                         t: "welcome".to_string(),
@@ -2476,12 +2891,21 @@ impl MeshServer {
                     };
                     let _ = out_tx.send(welcome).await;
 
+                    // A phone that just introduced itself must be told which of its capabilities
+                    // this computer has on: `Hub.kt` starts nothing until `hub.policy` says so,
+                    // which is why every hub page stayed dead on both sides.
+                    if pkt.os.as_deref() == Some("android") {
+                        let hub = state.inner.read().hub.clone();
+                        let _ = out_tx.send(crate::phone::hub_policy_packet(&hub)).await;
+                    }
+
                     // Tell the connecting peer which side we are on; it flips it for itself.
                     let side = state.inner.read().layout.side.clone();
                     let (sw, sh) = crate::kvm::virtual_desktop_size();
                     let layout_sync = WireMessage {
                         t: "kvm.layout".to_string(),
                         v: Some(1),
+                        o: Some(local_id.to_string()),
                         side: Some(side.clone()),
                         pc_side: Some(side),
                         sw: Some(sw),
@@ -2566,6 +2990,8 @@ impl MeshServer {
                 let _ = app.emit("state-change", &snap);
             }
             "bye" => {
+                // Read before the removal; see the note in the client-session teardown.
+                let was_driving = state.inner.read().input == "driving";
                 if let Some(ref pid) = pkt.id {
                     state.remove_client(pid);
                 }
@@ -2576,8 +3002,7 @@ impl MeshServer {
                     net.set_audio_accept(false);
                 }
                 crate::media::bridge::apply_audio(app, &state);
-                let was_driving = state.inner.read().input == "driving";
-                state.set_where_input("home");
+                // `remove_client` already sent the pointer home; see the note above.
                 crate::kvm::NativeInputInjector::release_all_keys();
                 if was_driving {
                     crate::kvm::NativeInputInjector::recenter_local_cursor();
@@ -2586,24 +3011,6 @@ impl MeshServer {
                 let _ = app.emit("state-change", &snap);
                 let window_reg = app.state::<crate::window_manager::ParkedWindowRegistry>();
                 let _ = window_reg.restore_all();
-            }
-            "k.mm" | "remote.mm" | "k.md" | "remote.md" | "k.mu" | "remote.mu"
-                | "k.wh" | "remote.wh" | "k.kd" | "remote.kd" | "k.ku" | "remote.ku"
-                | "clip" | "clip.image" | "clip.request" | "mesh.roster"
-                | "kvm.take" | "window.handoff.offer"
-                | "window.handoff.return" | "gamepad.event" | "chat.conv" | "notif.reply"
-                | "notif" | "notif.policy" | "audio.policy"
-                | "chat.want" | "wol.info" | "phone.media" | "phone.media.ctl"
-                | "apps.want" | "apps.list" | "apps.launch"
-                | "rz.offer" | "rz.take" | "files.batch" | "files.chunk"
-                | "files.done" | "files.ack" | "files.cancel" | "fclip.paste"
-                if !*authenticated.read() =>
-            {
-                log::warn!(
-                    "[Auth] Dropping unauthenticated packet '{}' from {}",
-                    pkt.t,
-                    peer_addr
-                );
             }
             // Input and handovers name exactly one device. With three or more connected, a packet
             // meant for another device must not make this one take the pointer, type, or accept a
@@ -2619,7 +3026,7 @@ impl MeshServer {
                     pkt.d
                 );
             }
-            "k.mm" | "remote.mm" => {
+            "k.mm" | "remote.mm" if mouse_accepted(&state) => {
                 // Inbound relative mouse / phone remote move. The delta can be
                 // fractional because the sending side scales it to this screen,
                 // so whole pixels are taken here and the remainder is carried
@@ -2628,6 +3035,20 @@ impl MeshServer {
                     let (ix, iy) = crate::kvm::accumulate_motion(dx, dy);
                     if ix != 0 || iy != 0 {
                         crate::kvm::NativeInputInjector::move_cursor_relative(ix, iy);
+                    }
+                    if (ix != 0 || iy != 0)
+                        && FIRST_MOVE_SINCE_TAKE.swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let now = crate::kvm::NativeInputInjector::cursor_position()
+                            .map(|(x, y)| format!("({:.0}, {:.0})", x, y))
+                            .unwrap_or_else(|| "(unknown)".to_string());
+                        log::info!(
+                            "[KVM] Movement from {} arrived: d=({:.1}, {:.1}) -> pointer at {}",
+                            peer_addr.ip(),
+                            dx,
+                            dy,
+                            now
+                        );
                     }
                     // A chain: the pointer this device was handed walks off its own screen, and
                     // another device is on that side. The device driving this one is asked to
@@ -2676,7 +3097,7 @@ impl MeshServer {
                     }
                 }
             }
-            "k.md" | "remote.md" => {
+            "k.md" | "remote.md" if mouse_accepted(&state) => {
                 // Mouse down
                 if let Some(b) = pkt.b {
                     let btn = match b {
@@ -2687,7 +3108,7 @@ impl MeshServer {
                     crate::kvm::NativeInputInjector::mouse_button(btn, true);
                 }
             }
-            "k.mu" | "remote.mu" => {
+            "k.mu" | "remote.mu" if mouse_accepted(&state) => {
                 // Mouse up
                 if let Some(b) = pkt.b {
                     let btn = match b {
@@ -2698,7 +3119,7 @@ impl MeshServer {
                     crate::kvm::NativeInputInjector::mouse_button(btn, false);
                 }
             }
-            "k.wh" | "remote.wh" => {
+            "k.wh" | "remote.wh" if mouse_accepted(&state) => {
                 // Mouse wheel / trackpad scroll. The direction is decided where the
                 // scroll lands: the setting sits with the computer being driven, and
                 // that is also the one whose apps move under it.
@@ -2930,7 +3351,7 @@ impl MeshServer {
                                     base64::prelude::BASE64_STANDARD.decode(b64)
                                 {
                                     if crate::kvm::set_shared_clipboard_image(&png_bytes) {
-                                        crate::kvm::note_remote_clipboard_image(png_bytes.len());
+                                        crate::kvm::note_remote_clipboard_image(&png_bytes);
                                         let w = item.w.unwrap_or(0);
                                         let h = item.height.unwrap_or(0);
                                         let thumb = crate::kvm::clipboard_thumb(
@@ -3066,6 +3487,15 @@ impl MeshServer {
                         };
                         let _ = out_tx.send(home).await;
                     } else {
+                        // No `route`: the sender is an app older than the mesh (or one whose
+                        // stamps were stripped for a peer that speaks none). It takes the pointer
+                        // and expects no answer, so this is not a failure — but it used to happen
+                        // in complete silence, which is how a stripped handover hid itself while
+                        // the sending side waited for an answer nobody owed it (`T079`).
+                        log::info!(
+                            "[KVM] Taking the pointer from {} (no route: the other app does not speak the mesh)",
+                            peer_addr.ip()
+                        );
                         state.set_where_input("driven");
                         // The other computer counts movement from the edge it crossed and
                         // gives control back when the movement returns to that point, so
@@ -3144,8 +3574,12 @@ impl MeshServer {
                                 .as_deref()
                                 .and_then(crate::mesh::opposite)
                                 .unwrap_or(snap.layout.side.as_str());
-                            if !keyboard_only {
-                                crate::kvm::NativeInputInjector::place_cursor_at_entry_edge(
+                            let entered = if keyboard_only {
+                                // A keyboard-only handover placed no pointer: nothing to track.
+                                crate::mesh::chain::reset();
+                                None
+                            } else {
+                                let at = crate::kvm::NativeInputInjector::place_cursor_at_entry_edge(
                                     place_side,
                                     pkt.edge_at.unwrap_or(0.5),
                                 );
@@ -3156,15 +3590,21 @@ impl MeshServer {
                                     place_side,
                                     pkt.edge_at.unwrap_or(0.5),
                                 );
-                            } else {
-                                // A keyboard-only handover placed no pointer: nothing to track.
-                                crate::mesh::chain::reset();
-                            }
+                                at
+                            };
+                            FIRST_MOVE_SINCE_TAKE.store(
+                                !keyboard_only,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            let placed = entered
+                                .map(|(x, y)| format!("({}, {})", x, y))
+                                .unwrap_or_else(|| "(no pointer)".to_string());
                             log::info!(
-                                "[Mesh] Taking the pointer from {} on our {} (route {})",
+                                "[Mesh] Taking the pointer from {} on our {} (route {}); entering at {}",
                                 from,
                                 place_side,
-                                route
+                                route,
+                                placed
                             );
                             let _ = out_tx
                                 .send(WireMessage {
@@ -3446,7 +3886,7 @@ impl MeshServer {
             }
             "gamepad.event" => {
                 log::info!("[Gamepad] Inbound gamepad event from {}: button={:?}, pressed={:?}", peer_addr, pkt.k, pkt.b);
-                let _ = app.emit("gamepad-event", &pkt);
+                log::debug!("[Gamepad] {} events from {}", pkt.t, peer_addr);
             }
             "notif.policy" => {
                 if *authenticated.read() {
@@ -3483,10 +3923,14 @@ impl MeshServer {
                     let mut found = false;
                     for conv in chats_vec.iter_mut() {
                         if conv.key == key {
-                            if let Some(ref items) = pkt.items {
+                            if let Some(items) = pkt
+                                .items
+                                .as_ref()
+                                .and_then(|v| serde_json::from_value::<Vec<crate::state::ChatItem>>(v.clone()).ok())
+                            {
                                 for item in items {
                                     if !conv.items.iter().any(|x| x.text == item.text && (x.at as i64 - item.at as i64).abs() < 1500) {
-                                        conv.items.push(item.clone());
+                                        conv.items.push(item);
                                     }
                                 }
                                 conv.items.sort_by_key(|i| i.at);
@@ -3521,7 +3965,11 @@ impl MeshServer {
                             id: pkt.id.clone(),
                             reply: pkt.reply.unwrap_or(false),
                             at: chrono::Utc::now().timestamp_millis() as u64,
-                            items: pkt.items.clone().unwrap_or_default(),
+                            items: pkt
+                                .items
+                                .as_ref()
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default(),
                         });
                     }
                     drop(s);
@@ -3546,6 +3994,61 @@ impl MeshServer {
                     let snap = state.snapshot();
                     let _ = app.emit("state-change", &snap);
                 }
+            }
+            "hub.set" => {
+                // The person switched a hub page on the phone. The computer keeps the setting, so
+                // the two pages agree and the `hub.policy` we send back still matches the phone.
+                let what = pkt
+                    .extra
+                    .get("what")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let on = pkt.extra.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !what.is_empty() {
+                    let mut s = state.inner.write();
+                    match what.as_str() {
+                        "calls" => s.hub.calls = on,
+                        "messages" => s.hub.messages = on,
+                        "media" => s.hub.media = on,
+                        "files" => s.hub.files = on,
+                        _ => {}
+                    }
+                }
+                let snap = state.snapshot();
+                let _ = app.emit("state-change", &snap);
+            }
+            "hub.state" => {
+                // The phone's own answer about what it can do. Stored verbatim and pushed, so
+                // the five hub pages show the phone's real permission instead of reading a
+                // `hub` object that never existed and staying disabled forever.
+                {
+                    let mut s = state.inner.write();
+                    let hub = &mut s.hub;
+                    hub.supported = true;
+                    let mut perm = serde_json::Map::new();
+                    if let Some(v) = pkt.calls.clone() {
+                        perm.insert("calls".to_string(), v);
+                    }
+                    if let Some(v) = pkt.messages.clone() {
+                        perm.insert("messages".to_string(), v);
+                    }
+                    if let Some(v) = pkt.media.clone() {
+                        perm.insert("media".to_string(), v);
+                    }
+                    if let Some(FilesField::Hub(v)) = pkt.files.clone() {
+                        perm.insert("files".to_string(), v);
+                    }
+                    hub.perm = serde_json::Value::Object(perm);
+                    if let Some(v) = pkt.bt.clone() {
+                        hub.bt = v;
+                    }
+                    if let Some(o) = pkt.opens {
+                        hub.opens = o;
+                    }
+                }
+                let snap = state.snapshot();
+                let _ = app.emit("state-change", &snap);
             }
             "phone.media" => {
                 let mut s = state.inner.write();
@@ -3578,6 +4081,26 @@ impl MeshServer {
                     return;
                 }
                 log::info!("[Files] Inbound files.batch from {}: batch_id={:?}", peer_addr, pkt.batch_id);
+                // The declared size is checked before anything is reserved or written. The limit
+                // is `protocol::FILE_MAX_BYTES`, the same number the phone and the webview hold;
+                // this side enforced none at all, so a batch could ask for any amount of disk.
+                let declared: u64 = pkt
+                    .total_bytes
+                    .or_else(|| {
+                        pkt.batch_files
+                            .as_ref()
+                            .map(|f| f.iter().map(|i| i.size).sum())
+                    })
+                    .unwrap_or(0);
+                if declared > crate::protocol::FILE_MAX_BYTES {
+                    log::warn!(
+                        "[Files] Refusing a batch of {} bytes from {}: over the {} byte limit",
+                        declared,
+                        peer_addr,
+                        crate::protocol::FILE_MAX_BYTES
+                    );
+                    return;
+                }
                 let batch_id = pkt.batch_id.clone().or(pkt.id.clone())
                     .unwrap_or_else(|| format!("batch_{}", chrono::Utc::now().timestamp_millis()));
                 let transfer_mgr = app.state::<crate::transport::transfer::TransferManager>();
@@ -3595,21 +4118,14 @@ impl MeshServer {
                         it.temp_path = Some(temp_dir.join(format!("{}_{}.part", batch_id, it.file_id)).to_string_lossy().to_string());
                     }
                     b
-                } else if let Some(ref files) = pkt.files {
-                    let file_tuples: Vec<(String, u64)> = files.iter().map(|f| (f.clone(), 1024)).collect();
+                } else if let Some(FilesField::Names(ref names)) = pkt.files {
+                    let file_tuples: Vec<(String, u64)> = names.iter().map(|f| (f.clone(), 1024)).collect();
                     crate::transport::transfer::TransferBatch::new(batch_id.clone(), file_tuples)
                 } else {
                     crate::transport::transfer::TransferBatch::new(batch_id.clone(), Vec::new())
                 };
 
                 transfer_mgr.batches.write().insert(batch_id.clone(), batch);
-                let _ = app.emit(
-                    "files-batch-started",
-                    &serde_json::json!({
-                        "batch_id": batch_id,
-                        "sender": pkt.name.clone().unwrap_or_else(|| peer_addr.to_string()),
-                    }),
-                );
             }
             "files.chunk" => {
                 if !file_packet_targets_local(pkt, local_id) {
@@ -3715,17 +4231,21 @@ impl MeshServer {
                     ..Default::default()
                 };
                 let _ = out_tx.send(ack_pkt).await;
-
-                let _ = app.emit(
-                    "transfer-progress",
-                    &serde_json::json!({
-                        "batch_id": batch_id,
-                        "file_id": file_id,
-                        "offset": new_offset,
-                    }),
-                );
             }
             "files.done" => {
+                // One name, two families: the computer↔computer batch (`files.batch`…`) and the
+                // phone's (`../specs/003-mount-without-adb/contracts/wire-file.md`). The phone's
+                // names the batch it was offered and carries no `file_id`; the send pipeline
+                // answers true only for a batch it knows, so a computer batch falls through to
+                // the arm below untouched.
+                if let Some(fileout) = app.try_state::<Arc<crate::phone::fileout::FileOut>>() {
+                    if fileout.handle(pkt) {
+                        // A waiter in Rust (a PUT on the mounted drive) learns the batch ended
+                        // here; the page is not sent this one, it reads the pipeline's row.
+                        claim_hub_answer(app, pkt);
+                        return;
+                    }
+                }
                 if !file_packet_targets_local(pkt, local_id) {
                     log::warn!("[Files] Ignoring files.done not addressed to local peer (dests={:?}, local_id={})", pkt.d, local_id);
                     return;
@@ -3809,6 +4329,7 @@ impl MeshServer {
                                 {
                                     let mut s = app_state.inner.write();
                                     s.files.incoming.last = Some(crate::state::FilesEvent {
+                                        peer: String::new(),
                                         ok: true,
                                         name,
                                         text: dest_path.to_string_lossy().to_string(),
@@ -3817,16 +4338,6 @@ impl MeshServer {
                                 }
                                 crate::commands::push_state(&app, &app_state);
                             }
-
-                            let _ = app.emit(
-                                "file-completed",
-                                &serde_json::json!({
-                                    "batch_id": batch_id,
-                                    "file_id": file_id,
-                                    "path": dest_path.to_string_lossy(),
-                                    "checksum": sender_total_hash,
-                                }),
-                            );
                         } else {
                             log::error!(
                                 "[Files] Total checksum mismatch for batch {} file {}! Sender hash: {}, computed: {}",
@@ -3839,14 +4350,6 @@ impl MeshServer {
                                     b.phase = crate::transport::transfer::TransferPhase::Failed;
                                 }
                             }
-                            let _ = app.emit(
-                                "transfer-failed",
-                                &serde_json::json!({
-                                    "batch_id": batch_id,
-                                    "file_id": file_id,
-                                    "error": "Total checksum mismatch against sender-supplied hash",
-                                }),
-                            );
                         }
                     }
                     Err(e) => {
@@ -3882,7 +4385,6 @@ impl MeshServer {
                 if let Some(ref b_id) = pkt.batch_id {
                     let transfer_mgr = app.state::<crate::transport::transfer::TransferManager>();
                     transfer_mgr.cancel_batch(b_id);
-                    let _ = app.emit("transfer-cancelled", &serde_json::json!({ "batch_id": b_id }));
                 }
             }
             "wol.info" => {
@@ -3936,7 +4438,26 @@ impl MeshServer {
                     let _ = app.emit("state-change", &snap);
                 }
             }
-            _ => {}
+            // Everything the phone's hub answers: a call's state or log, a thread's messages,
+            // media list or thumbnail, a folder listing, its shared folder. The hub pages consume
+            // these verbatim, so they are forwarded as they arrived rather than re-modelled here.
+            "call.state" | "call.done" | "call.log" | "contacts" | "sms.threads"
+            | "sms.thread" | "sms.part" | "sms.sent" | "sms.new" | "media.list"
+            | "media.thumb" | "media.view" | "media.done" | "fs.list" | "fs.done"
+            | "share.offer" | "share.set" => {
+                log::debug!("[Hub] Answer from the phone: {}", pkt.t);
+                route_hub_answer(
+                    pkt,
+                    |p| claim_hub_answer(app, p),
+                    |value| {
+                        let _ = app.emit("hub-message", &value);
+                    },
+                );
+            }
+            // A packet that reached the desktop and had nowhere to go is the failure that hid
+            // T089 for a whole build: every `file.*` from the phone landed here and nothing said
+            // so. It is logged by name, and the name is what a test asserts on.
+            _ => log::debug!("{}", unhandled_packet_line(&pkt.t)),
         }
     }
 }
@@ -4557,12 +5078,10 @@ impl NetworkManager {
             return Err("That address is this computer. Pick the other computer instead.".to_string());
         }
 
-        // The other computer may already have dialled us; don't open a second session.
-        if self.state.inner.read().link.state == "connected" {
-            return Ok(());
-        }
-
-        // Avoid duplicate concurrent connection if already connected to this peer
+        // Avoid a second session to the same device. This is per peer, not "is the link up":
+        // with a mesh, the primary pair can be connected while every other paired screen is
+        // still undialled, and a blanket "connected" return here would leave them that way
+        // (`dial_known_peers` would stop after the first device).
         {
             let guard = self.active_clients.read();
             if guard.values().any(|c| c.peer_addr.ip().to_string() == target_ip || c.id == target_addr) {
@@ -4608,15 +5127,7 @@ impl NetworkManager {
 
         let (mut write, mut read) = ws.split();
 
-        let resolved_addr: SocketAddr = target_addr
-            .trim_start_matches("ws://")
-            .trim_start_matches("wss://")
-            .parse::<SocketAddr>()
-            .or_else(|_| {
-                let host = target_addr.split(':').next().unwrap_or(target_addr);
-                format!("{}:{}", host, DEFAULT_PORT).parse::<SocketAddr>()
-            })
-            .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+        let resolved_addr = resolve_dial_addr(target_addr)?;
 
         let session_id = target_addr.to_string();
         let peer_id_holder = Arc::new(RwLock::new(None));
@@ -4704,6 +5215,9 @@ impl NetworkManager {
                                 tracker.record_ping();
                                 match msg {
                                     Message::Text(txt) => {
+                                        if !payload_fits(txt.len(), "text", &resolved_addr) {
+                                            break;
+                                        }
                                         if let Ok(pkt) = serde_json::from_str::<WireMessage>(&txt) {
                                             let is_bye = pkt.t == "bye";
                                             MeshServer::dispatch_incoming(
@@ -4726,6 +5240,9 @@ impl NetworkManager {
                                         }
                                     }
                                     Message::Binary(bin) => {
+                                        if !payload_fits(bin.len(), "binary", &resolved_addr) {
+                                            break;
+                                        }
                                         if let Ok(pkt) = serde_json::from_slice::<WireMessage>(&bin) {
                                             let is_bye = pkt.t == "bye";
                                             MeshServer::dispatch_incoming(
@@ -4761,6 +5278,8 @@ impl NetworkManager {
             }
 
             log::debug!("[Net] pair/client session {} ended", cur_id);
+            // Read before the removal: `remove_client` is what puts the desk back home.
+            let was_driving = state.inner.read().input == "driving";
             let recorded_peer_id = pid_holder.read().clone();
             {
                 let mut guard = clients_lock.write();
@@ -4774,8 +5293,6 @@ impl NetworkManager {
             if let Some(net) = app.try_state::<NetworkManager>() {
                 net.broadcast_roster();
             }
-            let was_driving = state.inner.read().input == "driving";
-            state.set_where_input("home");
             crate::kvm::NativeInputInjector::release_all_keys();
             if was_driving {
                 crate::kvm::NativeInputInjector::recenter_local_cursor();
@@ -4862,15 +5379,7 @@ impl NetworkManager {
 
         let (mut write, mut read) = ws.split();
 
-        let resolved_addr: SocketAddr = target_addr
-            .trim_start_matches("ws://")
-            .trim_start_matches("wss://")
-            .parse::<SocketAddr>()
-            .or_else(|_| {
-                let host = target_addr.split(':').next().unwrap_or(target_addr);
-                format!("{}:{}", host, DEFAULT_PORT).parse::<SocketAddr>()
-            })
-            .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+        let resolved_addr = resolve_dial_addr(target_addr)?;
 
         let session_id = target_addr.to_string();
         let peer_id_holder = Arc::new(RwLock::new(None));
@@ -5005,6 +5514,9 @@ impl NetworkManager {
                                 tracker.record_ping();
                                 match msg {
                                     Message::Text(txt) => {
+                                        if !payload_fits(txt.len(), "text", &resolved_addr) {
+                                            break;
+                                        }
                                         if let Ok(pkt) = serde_json::from_str::<WireMessage>(&txt) {
                                             let is_bye = pkt.t == "bye";
                                             MeshServer::dispatch_incoming(
@@ -5027,6 +5539,9 @@ impl NetworkManager {
                                         }
                                     }
                                     Message::Binary(bin) => {
+                                        if !payload_fits(bin.len(), "binary", &resolved_addr) {
+                                            break;
+                                        }
                                         if let Ok(pkt) = serde_json::from_slice::<WireMessage>(&bin) {
                                             let is_bye = pkt.t == "bye";
                                             MeshServer::dispatch_incoming(
@@ -5062,6 +5577,8 @@ impl NetworkManager {
             }
 
             log::debug!("[Net] pair session {} ended", cur_id);
+            // Read before the removal: `remove_client` is what puts the desk back home.
+            let was_driving = state.inner.read().input == "driving";
             let recorded_peer_id = pid_holder.read().clone();
             {
                 let mut guard = clients_lock.write();
@@ -5075,8 +5592,6 @@ impl NetworkManager {
             if let Some(net) = app.try_state::<NetworkManager>() {
                 net.broadcast_roster();
             }
-            let was_driving = state.inner.read().input == "driving";
-            state.set_where_input("home");
             crate::kvm::NativeInputInjector::release_all_keys();
             if was_driving {
                 crate::kvm::NativeInputInjector::recenter_local_cursor();
@@ -5334,6 +5849,17 @@ impl NetworkManager {
     }
 
     /// Broadcast event to all connected mesh peers.
+    /// Whether the mesh stamps a packet carries survive to the wire.
+    ///
+    /// Dormancy is about how many screens there are; understanding is about what the other app can
+    /// read. Only a device that never announced the mesh may be sent the older wire, so a
+    /// two-computer desk — one session, both apps mesh-capable — keeps `route`, `mouse` and
+    /// `keyboard` on a handover. Stripping them there made the other side take the pointer as a
+    /// build without the mesh does and answer nothing (`T079`).
+    fn keeps_mesh_stamps(&self) -> bool {
+        wire_keeps_mesh_stamps(self.state.mesh_active(), self.state.any_peer_speaks_mesh())
+    }
+
     /// Send without waiting, returning how many sessions took the packet.
     ///
     /// A zero means the packet never left: the caller is holding a keystroke that
@@ -5357,7 +5883,7 @@ impl NetworkManager {
         }
         // With one device connected, a packet must be exactly what the previous release sent.
         let active = self.state.mesh_active();
-        crate::mesh::strip_if_dormant(&mut pkt, active);
+        crate::mesh::strip_if_dormant(&mut pkt, self.keeps_mesh_stamps());
         // Live input belongs to the device holding the pointer; nobody else should act on it.
         if active && unaddressed {
             if let Some(partner) = self.state.mesh_partner() {
@@ -5417,7 +5943,7 @@ impl NetworkManager {
             }
         }
         if (dropped > 0 || skipped > 0)
-            && (pkt.t.starts_with("k.") || pkt.t.starts_with("remote."))
+            && (pkt.t.starts_with("k.") || pkt.t.starts_with("remote.") || is_sensitive || sent == 0)
         {
             log::debug!(
                 "[KVM] send {} -> sent={} dropped={} skipped={}",
@@ -5446,7 +5972,7 @@ impl NetworkManager {
         }
         // With one device connected, a packet must be exactly what the previous release sent.
         let active = self.state.mesh_active();
-        crate::mesh::strip_if_dormant(&mut pkt, active);
+        crate::mesh::strip_if_dormant(&mut pkt, self.keeps_mesh_stamps());
         // Live input belongs to the device holding the pointer; nobody else should act on it.
         if active && unaddressed {
             if let Some(partner) = self.state.mesh_partner() {
@@ -5552,10 +6078,25 @@ impl NetworkManager {
             .collect()
     }
 
-    /// Send to a specific peer in the mesh.
-    #[allow(dead_code)]
-    pub async fn send_to(&self, target_id: &str, pkt: WireMessage) {
+    /// Send to a specific peer in the mesh, stamped the way every other send is.
+    ///
+    /// The async sibling of `send_packet_to`: it delivers to the one device named, but the packet
+    /// still carries `o`/`s`/`d` (and `h`), because a receiver that cannot tell who sent a packet
+    /// — or whether it was addressed to it — drops it. Terminal and file-folder traffic comes
+    /// through here, so leaving it unstamped meant those packets arrived anonymous.
+    pub async fn send_to(&self, target_id: &str, mut pkt: WireMessage) {
         self.flush_motion();
+        if pkt.o.is_none() {
+            pkt.o = Some(self.local_id.clone());
+            let mut s = self.seq.lock();
+            *s += 1;
+            pkt.s = Some(*s);
+            if pkt.d.is_none() {
+                pkt.d = Some(vec![target_id.to_string()]);
+            }
+            pkt.h = Some(0);
+        }
+        crate::mesh::strip_if_dormant(&mut pkt, self.keeps_mesh_stamps());
         let tx_opt = {
             let guard = self.active_clients.read();
             guard.get(target_id).map(|c| c.tx.clone()).or_else(|| {
@@ -5687,19 +6228,169 @@ impl NetworkManager {
             let mut guard = self.active_clients.write();
             guard.clear();
         }
-        self.state.set_client(None);
+        // One call clears the desk the same way every other teardown does; overriding the
+        // individual fields here is how the four paths drifted apart.
+        self.state.clear_clients();
         self.state.set_pairing(None);
-        self.state.set_where_input("home");
         // An explicit Disconnect stays disconnected until the user connects again.
         self.state.inner.write().link.manual_off = true;
         let snap = self.state.snapshot();
         let _ = self.app.emit("state-change", &snap);
+    }
+
+    /// The phone's device id in the connected roster, or None when no phone is on the desk.
+    ///
+    /// The session itself does not carry an operating system: the roster does, because it is
+    /// built from the `hello` that introduced the device (`network.rs`, `PeerInfo`). That is the
+    /// one place that knows which peer is the phone, so it is the one asked.
+    pub fn phone_peer_id(&self) -> Option<String> {
+        self.state
+            .inner
+            .read()
+            .clients
+            .iter()
+            .find(|c| c.os.eq_ignore_ascii_case("android"))
+            .map(|c| c.id.clone())
+    }
+}
+
+/// The phone's two file pipelines speak through the session, and this is the session end of it.
+///
+/// Every packet is **addressed** to the phone: `send_packet_sync` with no `d` broadcasts, and a
+/// `file.chunk` of somebody's photo must never reach the other computer. A phone that is no
+/// longer connected drops the packet with a warning rather than quietly writing it to the desk.
+impl crate::phone::wire::PhoneWire for NetworkManager {
+    fn send(&self, mut pkt: WireMessage) {
+        if pkt.d.is_none() {
+            match self.phone_peer_id() {
+                Some(phone) => pkt.d = Some(vec![phone]),
+                None => {
+                    log::warn!(
+                        "[File] {} dropped: no phone is connected to receive it",
+                        pkt.t
+                    );
+                    return;
+                }
+            }
+        }
+        let sent = self.send_packet_sync(pkt.clone());
+        if sent == 0 {
+            // The queue was full or the session went: a chunk that is never written would leave
+            // the receiver waiting for it forever, so the failure is said here.
+            log::warn!("[File] {} was not queued for the phone", pkt.t);
+        }
+    }
+
+    fn queued_bytes(&self) -> u64 {
+        NetworkManager::queued_bytes(self)
+    }
+
+    fn has_phone(&self) -> bool {
+        self.phone_peer_id().is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_two_computer_desk_keeps_the_handover_fields_its_peer_can_read() {
+        // `T079`, found on the desk: the Mac crossed into the Windows PC, the PC took the pointer
+        // silently, and a second later the Mac logged `The other device did not answer; the pointer
+        // is home again`. Nothing logged on the PC at all. Cause: `mesh_active` counts sessions
+        // (`>= 2`), so the ordinary one-peer desk was "dormant" and the send path stripped the
+        // take's `route`; the PC then had a legacy take it could not answer, and the Mac's take
+        // timeout fired. Both computers were mesh-capable the whole time.
+        assert!(
+            wire_keeps_mesh_stamps(false, true),
+            "one session, a peer that announced the mesh: the stamps must stay"
+        );
+        assert!(wire_keeps_mesh_stamps(true, false), "two screens are never stripped");
+        assert!(wire_keeps_mesh_stamps(true, true));
+        assert!(
+            !wire_keeps_mesh_stamps(false, false),
+            "a device that never announced the mesh is still sent the older wire"
+        );
+    }
+
+    #[test]
+    fn a_hello_that_failed_its_token_is_never_answered() {        // `T077`, found on the Windows PC while redeploying: its pairing file was unreadable
+        // (`T076`), so every `hello` failed the token check — and it answered each one with a
+        // `welcome` anyway. A `welcome` carries no token, and the dialling side trusts it because
+        // it pinned the certificate at that address, so the Mac logged `Session with vasanth
+        // (win) added; 1 device(s) connected` while the PC logged `0` sessions and dropped 892
+        // packets. One side of the desk said connected; nothing crossed.
+        assert_eq!(handshake("hello", false), Handshake::Refuse);
+        assert_eq!(handshake("welcome", false), Handshake::Refuse);
+
+        // Proved: a `hello` earns our `welcome`; a `welcome` needs no answer, it is the answer.
+        assert_eq!(
+            handshake("hello", true),
+            Handshake::Accept {
+                answer_welcome: true
+            }
+        );
+        assert_eq!(
+            handshake("welcome", true),
+            Handshake::Accept {
+                answer_welcome: false
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_handshake_is_allowed_before_auth() {
+        // §3.1: a raw socket that sends `kvm.layout`, `kvm.home`, `kvm.next` (or anything else that
+        // moves a pointer, changes a setting or reports a file) must be refused until it has proved
+        // it is paired. The receive loop is default-deny; this pins the two exemptions to the
+        // handshake, so adding a control packet here is a test failure rather than a quiet hole.
+        assert!(auth_exempt("hello"));
+        assert!(auth_exempt("welcome"));
+
+        // The packet class the review found reaching an authenticated handler's code path, plus the
+        // rest of the control plane: none of them may be exempt.
+        for t in [
+            "kvm.layout",
+            "kvm.home",
+            "kvm.next",
+            "kvm.take",
+            "kvm.accept",
+            "kvm.refuse",
+            "kvm.release",
+            "kvm.lock",
+            "k.mm",
+            "k.md",
+            "k.mu",
+            "k.wh",
+            "k.kd",
+            "k.ku",
+            "remote.mm",
+            "remote.kd",
+            "clip",
+            "clip.request",
+            "clip.image",
+            "clip.image.part",
+            "files.offer",
+            "files.folder",
+            "files.batch",
+            "screen.state",
+            "screen.ctl",
+            "media.audio",
+            "media.screen",
+            "terminal.key",
+            "terminal.ok",
+            "notif",
+            "mesh.roster",
+            "pair",
+        ] {
+            assert!(!auth_exempt(t), "{t} must not be sent before the handshake");
+        }
+
+        // Anything unknown is denied too: the arm that uses this is `!auth_exempt(..) && !authed`.
+        assert!(!auth_exempt("something.invented.later"));
+        assert!(!auth_exempt(""));
+    }
 
     #[test]
     fn a_welcome_is_taken_only_as_the_device_we_dialled() {
@@ -5875,25 +6566,13 @@ mod tests {
         assert_eq!(parsed_home.t, "kvm.home");
     }
 
-    /// The packet a crossing sends today, byte for byte, captured from the build before the mesh
-    /// existed. With one device connected the mesh must not change the wire (`contracts/wire.md`,
-    /// rule 2), so this is the fixture the dormancy gate is checked against.
-    const GOLDEN_TAKE: &str = concat!(
-        r#"{"t":"kvm.take","v":1,"id":null,"name":null,"os":null,"port":null,"role":null,"#,
-        r#""fx":null,"o":null,"s":null,"d":null,"h":null,"target":null,"dx":null,"dy":null,"#,
-        r#""b":null,"k":null,"code":null,"vk":null,"ch":null,"tx":null,"im":null,"mods":null,"#,
-        r#""edgeAt":0.4213,"sw":null,"sh":null,"smooth":null,"text":null,"message":null,"#,
-        r#""ts":null,"png":null,"w":null,"height":null,"bytes":null,"parts":null,"shot":null,"#,
-        r#""on":null,"app":null,"key":null,"appName":null,"group":null,"reply":null,"#,
-        r#""items":null,"title":null,"subtitle":null,"body":null,"at":null,"accept":null,"#,
-        r#""macs":null,"address":null,"user":null,"ssh":null,"action":null,"pos":null,"#,
-        r#""rezume_item":null,"fingerprint":null,"files":null,"batchId":null,"fileId":null,"#,
-        r#""batchFiles":null,"sharedFolder":null,"totalBytes":null,"offset":null,"len":null,"#,
-        r#""data":null,"sha256Chunk":null,"sha256Total":null,"audio_bytes":null,"audioB64":null,"#,
-        r#""audioRate":null,"audioChs":null,"frame_png":null,"frameB64":null,"fps":null,"#,
-        r#""mode":null,"remote":null,"modes":null,"commit":null,"nonce":null,"token":null,"#,
-        r#""macId":null,"macName":null,"side":null,"apps":null,"pcSide":null}"#
-    );
+    /// The packet a crossing sends, and nothing else.
+    ///
+    /// With one device connected the mesh must not change the wire (`contracts/wire.md`, rule 2),
+    /// so this is the fixture the dormancy gate is checked against. It is also the whole weight
+    /// argument: before `skip_serializing_if` every `kvm.move` carried ~90 `"field":null` pairs —
+    /// hundreds of bytes per pointer sample — and that, not the mesh, was the wire's real cost.
+    const GOLDEN_TAKE: &str = r#"{"t":"kvm.take","v":1,"edgeAt":0.4213}"#;
 
     #[test]
     fn test_one_session_wire_is_unchanged_by_the_mesh() {
@@ -5920,6 +6599,15 @@ mod tests {
             json, GOLDEN_TAKE,
             "with one device connected the wire must be exactly what it was before the mesh"
         );
+
+        // Stronger than a golden string: no key beyond these three may be on the wire, so a
+        // field added later without `skip_serializing_if` fails here instead of silently
+        // costing bytes on every packet.
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let keys: Vec<&str> = wire.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, ["edgeAt", "t", "v"]);
     }
 
     #[test]
@@ -5966,6 +6654,17 @@ mod tests {
         assert_eq!(back.reckon, Some(12));
         assert_eq!(back.why.as_deref(), Some("busy"));
         assert_eq!(back.to.as_deref(), Some("laptop"));
+    }
+
+    #[test]
+    fn an_oversized_message_is_refused_before_it_is_parsed() {
+        // `MAX_PAYLOAD` was declared in protocol.js, Proto.kt and protocol.rs and enforced by
+        // none of them: a peer could send one message of any size and this side would allocate
+        // and parse it. The limit is the same number in all three files (`constants_agree`).
+        let peer: std::net::SocketAddr = "192.168.4.9:47800".parse().unwrap();
+        assert!(payload_fits(crate::protocol::MAX_PAYLOAD, "text", &peer));
+        assert!(!payload_fits(crate::protocol::MAX_PAYLOAD + 1, "text", &peer));
+        assert!(!payload_fits(crate::protocol::MAX_PAYLOAD * 2, "binary", &peer));
     }
 
     #[test]
@@ -6207,6 +6906,101 @@ mod tests {
 
         // An unknown peer id still lets the claim through.
         assert_eq!(layout_side_to_adopt("aaa", "", "right", "right"), Some("left"));
+    }
+
+    #[test]
+    fn a_claimed_answer_is_still_forwarded_to_the_page() {
+        // Two receivers, one answer: the mount's Rust waiter and the page. Claiming it for the
+        // waiter must not stop the page being sent it — the page asked for a listing too, and a
+        // page stuck on "Loading…" while the drive worked is exactly the split this forbids.
+        let mut answer = WireMessage {
+            t: "fs.list".to_string(),
+            path: Some("DCIM".to_string()),
+            ..Default::default()
+        };
+        answer.items = Some(serde_json::json!([{ "name": "Camera", "dir": true }]));
+        let claims = std::cell::Cell::new(0);
+        let mut emitted: Option<serde_json::Value> = None;
+        route_hub_answer(
+            &answer,
+            |p| {
+                claims.set(claims.get() + 1);
+                assert_eq!(p.t, "fs.list");
+                true
+            },
+            |v| emitted = Some(v),
+        );
+        assert_eq!(claims.get(), 1, "the broker looked at it");
+        let value = emitted.expect("and the page is still sent the answer");
+        assert_eq!(value["path"], "DCIM");
+        assert_eq!(value["items"][0]["name"], "Camera");
+    }
+
+    #[test]
+    fn a_fs_do_answer_carries_the_ref_it_answers() {
+        // The broker keys a folder action on `ref` (`phone/broker.rs`): two deletes in the same
+        // folder share a path, so the path cannot tell their answers apart.
+        let pkt: WireMessage = serde_json::from_value(serde_json::json!({
+            "t": "fs.done", "ref": "fs7", "ok": false, "error": "Read-only", "path": "DCIM"
+        }))
+        .expect("a folder action answer parses");
+        assert_eq!(pkt.ref_.as_deref(), Some("fs7"));
+        assert_eq!(pkt.path.as_deref(), Some("DCIM"));
+        let again: WireMessage =
+            serde_json::from_value(serde_json::to_value(&pkt).unwrap()).expect("round trip");
+        assert_eq!(again.ref_.as_deref(), Some("fs7"), "the key survives a round trip");
+    }
+
+    #[test]
+    fn pull_is_answered_failed_rather_than_ignored() {
+        // The phone asks for fast files; this build has none. A refusal that names the file is
+        // what makes `Files.kt` fall back to `file.offer` instead of waiting forever.
+        assert_eq!(file_route("file.pull"), FileRoute::Pull);
+        let ask = WireMessage {
+            t: "file.pull".to_string(),
+            id: Some("f1".to_string()),
+            ..Default::default()
+        };
+        let answer = file_pull_refusal(&ask);
+        assert_eq!(answer.t, "file.pull", "the answer names the same family");
+        assert_eq!(answer.id.as_deref(), Some("f1"), "and the same file");
+        assert_eq!(answer.failed, Some(true));
+        let json = serde_json::to_string(&answer).expect("it serializes");
+        assert!(json.contains("\"failed\":true"), "{}", json);
+    }
+
+    #[test]
+    fn an_unknown_type_is_logged_by_name() {
+        // SC-006: a packet with no arm is diagnosable from the log alone — the name in the
+        // sentence is the whole point, and a family that reached `_ =>` silently is T089.
+        assert_eq!(file_route("file.whatever"), FileRoute::No);
+        assert_eq!(
+            unhandled_packet_line("file.whatever"),
+            "[Wire] file.whatever was not handled"
+        );
+        // Every type the phone's family defines reaches a pipeline, so none of them can log this.
+        for t in [
+            "file.offer",
+            "file.chunk",
+            "file.end",
+            "file.accept",
+            "file.refuse",
+            "file.done",
+            "file.cancel",
+            "file.pull",
+        ] {
+            assert_ne!(file_route(t), FileRoute::No, "{} has no pipeline", t);
+        }
+        // And the computer's own `files.*` family is not rerouted into the phone's (they share
+        // the `files.done` name, and that is the one that got mixed up before).
+        for t in ["files.batch", "files.chunk", "files.done", "files.cancel", "files.ack"] {
+            assert_eq!(
+                file_route(t),
+                FileRoute::No,
+                "{} belongs to the computer family",
+                t
+            );
+        }
     }
 
     #[test]
@@ -6906,5 +7700,101 @@ mod tests {
             assert_eq!(data_b, payload_beta);
             assert_eq!(format!("{:x}", sha2::Sha256::digest(&data_b)), hash_beta);
         });
+    }
+
+    /// `T087`: a folder listing is a `WireMessage` too.
+    ///
+    /// `items` was typed `Vec<ChatItem>` (at/from/text/me), and `sms.thread` is not the only
+    /// packet that carries `items`: `fs.list` answers carry `{name, dir, at, size}` and
+    /// `media.list` answers carry media entries. A packet that does not fit the struct is not
+    /// "handled badly" — `serde_json::from_str::<WireMessage>` returns an error and the read loop
+    /// drops it with `if let Ok(pkt)`, so the answer vanished before any handler saw it. On the
+    /// desk that was Phone Files sitting on "Loading…" while the phone logged
+    /// `hub fs.list answer 5282 chars sent=true items=80`.
+    #[test]
+    fn a_folder_listing_is_a_wire_message() {
+        let listing = serde_json::json!({
+            "t": "fs.list",
+            "path": "",
+            "items": [
+                { "name": "Download", "dir": true, "at": 1_700_000_000u64, "n": 3 },
+                { "name": "notes.txt", "dir": false, "at": 1_700_000_001u64, "size": 12 }
+            ],
+            "free": 12_345u64,
+            "total": 67_890u64
+        });
+        let pkt: WireMessage =
+            serde_json::from_value(listing.clone()).expect("a folder listing parses");
+        assert_eq!(pkt.t, "fs.list");
+        assert_eq!(pkt.items.as_ref().unwrap().as_array().unwrap().len(), 2);
+        // The folder is a typed field now (it is the key a Rust waiter correlates on, and it
+        // was the one hub key the desktop read through `extra` in every module).
+        assert_eq!(pkt.path.as_deref(), Some(""));
+        assert_eq!(pkt.extra.get("free").and_then(|v| v.as_u64()), Some(12_345));
+
+        // A chat conversation still reads back as chat items.
+        let chat = serde_json::json!({
+            "t": "chat.conv",
+            "app": "com.whatsapp",
+            "key": "alice",
+            "items": [{ "at": 2000u64, "from": "Alice", "text": "Hi", "me": false }]
+        });
+        let pkt: WireMessage = serde_json::from_value(chat).expect("a conversation parses");
+        let items: Vec<crate::state::ChatItem> =
+            serde_json::from_value(pkt.items.unwrap()).expect("chat items parse");
+        assert_eq!(items[0].text, "Hi");
+    }
+
+    /// A phone's `file.offer` (the shape `Files.kt send()` writes) must survive the envelope and
+    /// come back out with every key it came in with. Before this, all of them except `id`/`name`
+    /// lived in `extra`; `size`, `drop`, `rel`, `batch`, `index`, `count` are typed now, and a
+    /// field added to the envelope must not drop the batch total the receiver shows as progress.
+    #[test]
+    fn file_offer_round_trips_without_losing_extra_keys() {
+        let offer = serde_json::json!({
+            "t": "file.offer",
+            "v": 1,
+            "id": "5d6c2a8e",
+            "name": "IMG_0001.jpg",
+            "size": 5_242_880u64,
+            "drop": "send",
+            "batch": "b-1",
+            "rel": "Photos/2024/IMG_0001.jpg",
+            "index": 0,
+            "count": 2,
+            "bytes": 10_485_760u64
+        });
+        let pkt: WireMessage = serde_json::from_value(offer.clone()).expect("a file offer parses");
+        assert_eq!(pkt.size, Some(5_242_880));
+        assert_eq!(pkt.drop.as_deref(), Some("send"));
+        assert_eq!(pkt.batch.as_deref(), Some("b-1"));
+        assert_eq!(pkt.rel.as_deref(), Some("Photos/2024/IMG_0001.jpg"));
+        assert_eq!(pkt.count, Some(2));
+        // `bytes` is the batch total, a field the clipboard image also uses; the value survives
+        // whichever meaning the packet gives it.
+        assert_eq!(pkt.bytes, Some(10_485_760));
+        // A key this build does not name still rides along.
+        assert!(pkt.extra.get("bytes").is_none(), "typed fields do not duplicate into extra");
+
+        let back = serde_json::to_value(&pkt).expect("a file offer serializes");
+        for key in ["t", "id", "name", "size", "drop", "batch", "rel", "index", "count", "bytes"] {
+            assert_eq!(back.get(key), offer.get(key), "key {} changed on the way out", key);
+        }
+    }
+
+    /// `file.cancel` may carry `pause`, and `file.done` may carry `path`/`error`; neither is
+    /// named here, and both must survive so a batch's outcome is readable by a peer.
+    #[test]
+    fn file_done_and_cancel_keep_their_unnamed_keys() {
+        let done = serde_json::json!({ "t": "file.done", "id": "a", "ok": true, "path": "Download/a.jpg" });
+        let pkt: WireMessage = serde_json::from_value(done).expect("a done parses");
+        let back = serde_json::to_value(&pkt).expect("a done serializes");
+        assert_eq!(back.get("ok"), Some(&serde_json::json!(true)));
+        assert_eq!(back.get("path").and_then(|v| v.as_str()), Some("Download/a.jpg"));
+
+        let cancel = serde_json::json!({ "t": "file.cancel", "id": "a", "pause": true });
+        let pkt: WireMessage = serde_json::from_value(cancel).expect("a cancel parses");
+        let back = serde_json::to_value(&pkt).expect("a cancel serializes");
+        assert_eq!(back.get("pause"), Some(&serde_json::json!(true)));
     }
 }

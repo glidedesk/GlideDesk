@@ -1,9 +1,9 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! What this app knows about each other device it is connected to.
 //!
-//! Reference: `shared/mesh.js` (`Mesh` — the registry, `addPeer`/`removePeer`/`get`/`peers`) and
-//! `mac/mesh/kvm.js` (`partner`, `peerRoute`, `mode`). Scenarios: `shared/test/mesh-registry.js`,
-//! `shared/test/mesh-chain.js`.
+//! Reference: `TwinDesk/ui/shared/mesh.js` (`Mesh` — the registry, `addPeer`/`removePeer`/`get`/`peers`) and
+//! `mac/mesh/kvm.js` (`partner`, `peerRoute`, `mode`). Scenarios: `TwinDesk/ui/shared/test/mesh-registry.js`,
+//! `TwinDesk/ui/shared/test/mesh-chain.js`.
 //!
 //! One rule governs the whole file: **at most one device may be driven and at most one may be
 //! driving**. A crossing that would break that is refused, never silently accepted, so no device is
@@ -271,6 +271,14 @@ impl MeshState {
         if fresh.id.is_empty() || fresh.id == self_id {
             return false;
         }
+        // The device that was refused is connected now, so "… is not connected" is no longer true
+        // and must not stay on the page. A refusal is a sentence about the moment it happened; the
+        // page showed one for the rest of the session because nothing ever took it back, even with
+        // the device listed as connected directly beneath it (`T085`).
+        if self.session(&fresh.id).is_none() && self.sessions.len() >= super::MAX_DEVICES {
+            return false;
+        }
+        self.clear_refusal_about(&fresh.id, &fresh.name);
         if let Some(existing) = self.session_mut(&fresh.id) {
             // Keep what the handover knows; take the newly observed connection facts.
             let role = existing.role;
@@ -281,9 +289,6 @@ impl MeshState {
             self.refresh_roster();
             self.refresh_active();
             return true;
-        }
-        if self.sessions.len() >= super::MAX_DEVICES {
-            return false;
         }
         self.sessions.push(fresh);
         self.reckon += 1;
@@ -413,6 +418,25 @@ impl MeshState {
             why: why.to_string(),
             at: now_ms(),
         });
+    }
+
+    /// Drop the refusal that names this device, if it is the one showing.
+    ///
+    /// Matched on id **or** name: a refusal is recorded with whatever the caller had to hand (a
+    /// session id on the crossing path, a name in the copy path), and `Refusal.device` is shown to
+    /// the person in place of "The other device".
+    fn clear_refusal_about(&mut self, id: &str, name: &str) {
+        let names_this_one = self
+            .last_refusal
+            .as_ref()
+            .map(|r| {
+                r.device.eq_ignore_ascii_case(id)
+                    || (!name.is_empty() && r.device.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(false);
+        if names_this_one {
+            self.last_refusal = None;
+        }
     }
 
     /// The session currently driven by another device, if any.
@@ -705,6 +729,58 @@ mod tests {
         assert_eq!(b.route, 4, "the handover route is not reset by a reconnect");
         assert_eq!(b.role, Role::Driving, "a reconnect does not stop the pointer");
         assert!(b.mesh);
+    }
+
+    /// `T085`: a refusal is a sentence about the moment it happened. Once that device is
+    /// connected, "… is not connected" is a lie and must not stay on the page.
+    ///
+    /// Seen on the desk: the Linux screen dropped, a crossing aimed at it was refused
+    /// (`not_connected`), it reconnected a minute later, and the Multi-device page went on saying
+    /// "glidedesk-linux is not connected." directly above a list that showed it connected.
+    #[test]
+    fn a_device_that_connects_takes_its_refusal_off_the_page() {
+        let mut m = MeshState::default();
+        m.upsert(session("laptop"), "me");
+        m.refusal("laptop", "not_connected");
+        assert_eq!(
+            m.last_refusal.as_ref().map(|r| r.why.as_str()),
+            Some("not_connected")
+        );
+
+        assert!(m.upsert(session("laptop"), "me"), "the laptop comes back");
+        assert!(
+            m.last_refusal.is_none(),
+            "and with it the reason it could not be reached goes away"
+        );
+
+        // A refusal about a *different* device is still the truth and must survive.
+        m.refusal("phone", "not_connected");
+        assert!(m.upsert(session("tablet"), "me"));
+        assert_eq!(
+            m.last_refusal.as_ref().map(|r| r.device.as_str()),
+            Some("phone"),
+            "the tablet connecting says nothing about the phone"
+        );
+    }
+
+    /// The copy path records the device by the name a person reads, the crossing path by its id:
+    /// both are the same device, so both are taken back when it connects.
+    #[test]
+    fn a_refusal_recorded_by_name_goes_away_too() {
+        let mut m = MeshState::default();
+        m.refusal("Developer’s Mac mini", "too_large");
+        let fresh = MeshSession::connected(
+            "e95be60a950f4b1ec2ed484eaf7125cb",
+            "Developer’s Mac mini",
+            "mac",
+            None,
+            2_000,
+        );
+        assert!(m.upsert(fresh, "me"));
+        assert!(
+            m.last_refusal.is_none(),
+            "the name is the same device, however the refusal was written down"
+        );
     }
 
     #[test]

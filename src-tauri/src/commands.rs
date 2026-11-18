@@ -1,5 +1,7 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
-// Tauri v2 + Rust Proof-of-Concept: IPC commands matching window.macshare contract.
+// Tauri v2 IPC commands: the backend half of the contract `ui/shared/tauri-bridge.js` exposes as
+// `window.glidedesk`. A command is reachable only through that bridge, and
+// `scripts/verify-bridge-parity.js` checks the two halves agree on names, arguments and state paths.
 
 use crate::network::NetworkManager;
 #[allow(unused_imports)]
@@ -22,17 +24,16 @@ pub fn set_kvm(partial: Value, state: State<'_, AppState>, app: AppHandle) -> Re
     {
         let mut s = state.inner.write();
         if let Some(shared) = partial.get("shared").and_then(|v| v.as_bool()) {
-            s.kvm.linked = shared;
-            s.kvm.mouse = shared;
-            s.kvm_state.linked = shared;
+            // The master switch means "stop sharing input". Leaving `keyboard` set here meant
+            // keystrokes kept flowing from a machine whose page showed sharing as off, because
+            // Windows and macOS gate the sender on `kvm.keyboard` alone.
+            crate::state::apply_input_sharing(&mut s.kvm, shared);
         }
         if let Some(linked) = partial.get("linked").and_then(|v| v.as_bool()) {
             s.kvm.linked = linked;
-            s.kvm_state.linked = linked;
         }
         if let Some(locked) = partial.get("locked").and_then(|v| v.as_bool()) {
             s.kvm.locked = locked;
-            s.kvm_state.locked = locked;
         }
         if let Some(mouse) = partial.get("mouse").and_then(|v| v.as_bool()) {
             s.kvm.mouse = mouse;
@@ -1079,13 +1080,18 @@ pub async fn refresh_found(
 #[tauri::command]
 pub async fn disconnect(
     network: State<'_, NetworkManager>,
+    state: State<'_, AppState>,
     registry: State<'_, crate::window_manager::ParkedWindowRegistry>,
+    app: AppHandle,
 ) -> Result<(), String> {
     network.disconnect().await;
     let restored = registry.restore_all();
     if !restored.is_empty() {
         log::info!("[WindowHandoff] User disconnect: restored {} parked window(s)", restored.len());
     }
+    // The page renders from pushed state: without this the single-peer screen keeps showing
+    // "connected" until some unrelated event happens to arrive.
+    push_state(&app, &state);
     Ok(())
 }
 
@@ -1093,7 +1099,7 @@ pub async fn disconnect(
 ///
 /// The Multi-device page lists every connected device; "Disconnect" on a row must end that one
 /// link. The whole-desk `disconnect` command stays as it was for the single-peer pages.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub async fn disconnect_device(
     device_id: String,
     network: State<'_, NetworkManager>,
@@ -1118,7 +1124,7 @@ pub async fn disconnect_device(
     Ok(())
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub fn assign_edge(
     side: String,
     device_id: Option<String>,
@@ -1173,6 +1179,9 @@ pub fn set_app(partial: Value, state: State<'_, AppState>, network: State<'_, Ne
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
                 s.files.last = Some(crate::state::FilesEvent {
+                    // The computer↔computer family: `peer` names a phone transfer, and this is not
+                    // one (`phone/filein.rs` is the only writer that fills it).
+                    peer: String::new(),
                     ok: last.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
                     name: last.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     text: last.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -1192,9 +1201,6 @@ pub fn set_app(partial: Value, state: State<'_, AppState>, network: State<'_, Ne
             if let Some(b) = terminal.get("allowMac").and_then(|v| v.as_bool()) { s.terminal.allow_mac = b; }
             if let Some(b) = terminal.get("enabled").and_then(|v| v.as_bool()) { s.terminal.enabled = b; }
         }
-        if let Some(mode) = partial.get("mode").and_then(|v| v.as_str()) {
-            s.pc_screen.mode = mode.to_string();
-        }
         if let Some(allow) = partial.get("allow").and_then(|v| v.as_bool()) {
             s.pc_apps.allow = allow;
         }
@@ -1203,6 +1209,14 @@ pub fn set_app(partial: Value, state: State<'_, AppState>, network: State<'_, Ne
         }
         if let Some(on) = partial.get("on").and_then(|v| v.as_bool()) {
             s.audio.enabled = on;
+        }
+    }
+    // A mode change is a sharing change: switching to Mirror/Extend has to start the capture
+    // and tell the other computer, so it goes through `apply_sharing` rather than writing
+    // `pc_screen.mode` behind its back.
+    if let Some(mode) = partial.get("mode").and_then(|v| v.as_str()) {
+        if crate::streaming::validate_display_mode(mode).is_ok() {
+            crate::streaming::apply_sharing(Some(mode), mode != "off", &state, &app);
         }
     }
     push_state(&app, &state);
@@ -1219,8 +1233,17 @@ pub fn set_app(partial: Value, state: State<'_, AppState>, network: State<'_, Ne
     // The Files page's choices are the setup a person should only do once: keep them
     // for the next launch.
     if partial.get("files").is_some() {
+        // "Take files from" and the received folder are the receive pipeline's own settings:
+        // hand them over now, so the next offer is judged by what the page shows (`T008`).
+        crate::phone::apply_receive_settings(&app, &state);
         let files = state.inner.read().files.clone();
         crate::pairstore::save_files(&files);
+    }
+    // The General page's switch is a choice too; without this it came back at its
+    // default after every restart (T082).
+    if partial.get("hud").is_some() {
+        let app_ui = state.inner.read().app.clone();
+        crate::pairstore::save_app(&app_ui);
     }
     Ok(())
 }
@@ -1230,9 +1253,9 @@ pub fn set_monitor(partial: Value, state: State<'_, AppState>, app: AppHandle) -
     log::info!("Updating monitor configuration: {:?}", partial);
     {
         let mut s = state.inner.write();
-        if let Some(mode) = partial.get("mode").and_then(|v| v.as_str()) {
-            s.pc_screen.mode = mode.to_string();
-        }
+        // No `mode` here on purpose: this is the Receive window's own settings (sound, pace,
+        // frame generation). Which mode *we* share is `apply_sharing`'s, and which mode the
+        // other computer shares arrives in its `screen.state`.
         if let Some(mute) = partial.get("mute").and_then(|v| v.as_bool()) {
             s.monitor.mute = mute;
         }
@@ -1331,7 +1354,7 @@ pub fn forget(id: String, state: State<'_, AppState>, app: AppHandle) -> Result<
 }
 
 /// Forget one device of several (`contracts/state-and-ui.md`, Multi-device page).
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub fn forget_device(
     device_id: String,
     state: State<'_, AppState>,
@@ -1448,16 +1471,6 @@ pub async fn send_files_to_peer(
         batches.insert(batch_id.clone(), batch.clone());
     }
 
-    let _ = app.emit(
-        "transfer-started",
-        &serde_json::json!({
-            "batch_id": batch_id,
-            "files_count": files.len(),
-            "total_bytes": batch.total_bytes,
-            "route": route.mode.to_string(),
-        }),
-    );
-
     // 4. Send files.batch header to peer
     let batch_pkt = crate::network::WireMessage {
         t: "files.batch".to_string(),
@@ -1466,7 +1479,7 @@ pub async fn send_files_to_peer(
         batch_id: Some(batch_id.clone()),
         batch_files: Some(wire_items.clone()),
         total_bytes: Some(total_bytes),
-        files: Some(files.clone()),
+        files: Some(crate::network::FilesField::Names(files.clone())),
         target: target.clone(),
         d: Some(dest.clone()),
         ..Default::default()
@@ -1586,16 +1599,6 @@ pub async fn send_files_to_peer(
                     let _ = b.set_file_offset(&wi.file_id, current_offset);
                 }
             }
-
-            let _ = app.emit(
-                "transfer-progress",
-                &serde_json::json!({
-                    "batch_id": batch_id,
-                    "file_id": wi.file_id,
-                    "offset": current_offset,
-                    "total": file_size,
-                }),
-            );
         }
 
         // Send files.done with SENDER-SUPPLIED total sha256
@@ -1631,14 +1634,6 @@ pub async fn send_files_to_peer(
         }
     }
 
-    let _ = app.emit(
-        "transfer-completed",
-        &serde_json::json!({
-            "batch_id": batch_id,
-            "phase": "batchDone",
-        }),
-    );
-
     // Say on the Files page what was sent and where it went, so the bar that only
     // shows during the transfer is not the only sign it happened.
     {
@@ -1663,6 +1658,7 @@ pub async fn send_files_to_peer(
         {
             let mut s = state.inner.write();
             s.files.last = Some(crate::state::FilesEvent {
+                peer: String::new(),
                 ok: true,
                 name: shown,
                 text: format!("to {}", dest[0]),
@@ -1756,7 +1752,6 @@ pub async fn choose_send_files(app: AppHandle) -> Result<Vec<String>, String> {
         .map_err(|e| format!("File dialog task failed: {}", e))??;
     if !files.is_empty() {
         log::info!("[ChooseFiles] {} file(s) chosen for sending", files.len());
-        let _ = app.emit("files-selected", &files);
     }
     Ok(files)
 }
@@ -1886,6 +1881,8 @@ pub fn set_projection_fullscreen(on: bool, app: AppHandle) -> Result<(), String>
 }
 
 pub fn push_state(app: &AppHandle, state: &AppState) {
+    // The phone's pipelines state their own rows; the snapshot formats them (`state.rs`).
+    crate::phone::publish_transfers(app, state);
     {
         // Keep the shown received folder equal to where files really go, so the
         // General page never promises a folder that is not used.
@@ -2120,11 +2117,14 @@ mod tests {
             let kvm_payload = serde_json::json!({ "shared": false });
             if let Some(shared) = kvm_payload.get("shared").and_then(|v| v.as_bool()) {
                 s.kvm.linked = shared;
-                s.kvm.mouse = shared;
-                s.kvm_state.linked = shared;
+                if !shared {
+                    s.kvm.mouse = false;
+                    s.kvm.keyboard = false;
+                }
             }
             assert!(!s.kvm.linked);
             assert!(!s.kvm.mouse);
+            assert!(!s.kvm.keyboard);
 
             // 2. Clipboard master switch { enabled: false }
             let clip_payload = serde_json::json!({ "enabled": false });

@@ -1,8 +1,8 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! Pooled messages: fan-out, dedupe by `(origin, seq)` and relay, for items meant for everyone.
 //!
-//! Reference: `shared/mesh.js` (`Pool`), constants `POOL_SEEN_LIMIT` / `POOL_MAX_HOPS`. Scenarios:
-//! `shared/test/mesh-pool.js`.
+//! Reference: `TwinDesk/ui/shared/mesh.js` (`Pool`), constants `POOL_SEEN_LIMIT` / `POOL_MAX_HOPS`. Scenarios:
+//! `TwinDesk/ui/shared/test/mesh-pool.js`.
 //!
 //! Two kinds of message exist on the wire and there is no third (`contracts/wire.md`):
 //!
@@ -83,7 +83,7 @@ fn plain(pkt: &WireMessage) -> WireMessage {
     out
 }
 
-/// Fan-out, dedupe and relay for one kind of pooled item (`shared/mesh.js`: `Pool`).
+/// Fan-out, dedupe and relay for one kind of pooled item (`TwinDesk/ui/shared/mesh.js`: `Pool`).
 ///
 /// `start` is where this device's sequence numbers begin: by default the wall clock in
 /// milliseconds, so a restarted app numbers past its last run. Starting from zero again would make
@@ -312,7 +312,7 @@ mod tests {
         msg.text.clone().unwrap_or_default()
     }
 
-    /// The in-memory network of `shared/test/mesh-pool.js`: nodes on a graph, a queue of messages,
+    /// The in-memory network of `TwinDesk/ui/shared/test/mesh-pool.js`: nodes on a graph, a queue of messages,
     /// delivery in any order.
     struct Net {
         nodes: HashMap<String, Node>,

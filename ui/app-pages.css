@@ -1,35 +1,106 @@
 /* GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE. */
-/* Page-specific pieces: overview hero, layout picker, clipboard history, roadmap pages. */
+/* Page pieces plus the card grammar the shell and the pages share. The grammar is measured from
+   LinkMyMac: ../specs/004-linkmymac-ui-redesign/evidence/tokens.md. */
 
-/* Overview hero */
-.hero { padding: 22px 20px 16px; }
-.hero-devices { display: grid; grid-template-columns: 1fr 1.2fr 1fr; align-items: center; }
-.hero-device { text-align: center; }
+/* ---------- the card grammar: hero, standard, dashed, activity ---------- */
+/* A pale tint of the glyph's own hue over the surface, the glyph at full saturation — the one
+   construction the reference uses for every coloured square. */
+.icon-tile {
+  display: grid; place-items: center; flex: none; width: 40px; height: 40px;
+  border-radius: var(--r-tile); color: var(--tint, var(--accent));
+  background: color-mix(in srgb, var(--tint, var(--accent)) 14%, var(--card));
+}
+/* On the hero the tile mixes with that card's surface, not the standard one. */
+.hero-card .icon-tile { background: color-mix(in srgb, var(--tint, var(--accent)) 14%, var(--hero-fill)); }
+.icon-tile svg { width: 56%; height: 56%; stroke: currentColor; fill: none; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.icon-tile.sm { width: 30px; height: 30px; border-radius: 9px; }
+.icon-tile.lg { width: 64px; height: 64px; border-radius: 16px; }
+.icon-tile.plain { color: var(--faint); background: var(--well); }
+.icon-tile .badge { position: absolute; right: -2px; bottom: -2px; width: 12px; height: 12px; border-radius: 50%; background: var(--good); box-shadow: 0 0 0 2.5px var(--content); }
+.icon-tile { position: relative; }
+
+.hero-card {
+  display: flex; align-items: center; gap: 18px; padding: 18px 20px; margin-bottom: 16px;
+  border-radius: var(--r-hero); background: var(--hero-fill);
+}
+.hero-body { flex: 1; min-width: 0; }
+.hero-body h2 { margin: 0 0 4px; font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
+.hero-body p { margin: 0; color: var(--muted); max-width: 44ch; }
+.hero-card .chip, .hero-card .btn { flex: none; }
+/* The hero's trailing action: one button at the card's edge (UI.hero + ui-overview.js). */
+.hero-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.hero-side[hidden] { display: none; }
+/* The page's own controls sit under the sentence, left-aligned (UI.hero + app.js). */
+.hero-card .hero-actions { justify-content: flex-start; flex-wrap: wrap; margin-top: 10px; }
+.hero-body p.bad { color: var(--bad); }
+
+.empty-card {
+  display: flex; align-items: center; gap: 18px; padding: 18px 20px; margin-bottom: 16px;
+  border: 1.5px dashed var(--strong-line); border-radius: var(--r-card); background: var(--card);
+  transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease);
+}
+.empty-card .hero-body h2 { font-size: 17px; }
+.empty-card.over { border-color: var(--accent); background: var(--accent-soft); }
+
+.section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 2px 10px; }
+.section-title h2 { margin: 0; font-size: var(--fs-section); font-weight: 600; }
+.section-title .sub { color: var(--muted); font-size: 12px; margin: 1px 0 0; }
+
+.activity-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 16px; align-items: start;
+}
+/* The content column is not the viewport once the sidebar is there, so these follow their own
+   width: two cards while there is room, one when there is not. Chromium 105+ (Tauri v2) has
+   container queries; the fallback reads the window instead. */
+@container (max-width: 560px) {
+  .hero-card, .empty-card { flex-wrap: wrap; padding: 16px; gap: 14px; }
+  .hero-card .chip, .empty-card .chip { margin-left: auto; }
+}
+@supports not (container-type: inline-size) {
+  @media (max-width: 800px) { .hero-card, .empty-card { flex-wrap: wrap; } }
+}
+.activity-card { margin: 0; display: flex; flex-direction: column; min-height: 0; }
+.activity-head { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px 12px; }
+.activity-head .grow { flex: 1; min-width: 0; }
+.activity-head h3 { margin: 0 0 2px; font-size: var(--fs-section); font-weight: 600; letter-spacing: -0.01em; }
+.activity-head p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.activity-body { padding: 0 16px 12px; }
+.activity-line { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 12.5px; min-width: 0; }
+.activity-line .who { color: var(--muted); flex: none; }
+.activity-line .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-quiet { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px; }
+.activity-more { margin-top: auto; border-top: 1px solid var(--row-line); }
+.activity-more .row { min-height: 36px; padding: 6px 16px; }
+.activity-more .row .label { font-size: 12.5px; }
+.collapse { border: 0; background: none; padding: 3px; border-radius: 6px; color: var(--faint); cursor: default; display: grid; place-items: center; flex: none; }
+.collapse:hover { background: var(--nav-hover); color: var(--text); }
+.collapse svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.2s var(--ease); }
+.activity-card.collapsed .activity-body, .activity-card.collapsed .activity-more { display: none; }
+.activity-card.collapsed .collapse svg { transform: rotate(-90deg); }
+.activity-preview-hidden .what { color: var(--faint); font-style: italic; }
+
+/* The setup banner above the title: a card, one sentence, one action. */
+.callout {
+  display: flex; align-items: center; gap: 14px; padding: 13px 16px; margin-bottom: 4px;
+  border-radius: var(--r-card); background: var(--card); border: 1px solid var(--line);
+}
+.callout .grow { flex: 1; min-width: 0; }
+.callout h2 { margin: 0 0 2px; font-size: 13.5px; font-weight: 620; }
+.callout p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.callout .btn { flex: none; }
+
+/* kept for the phone page, which draws its own small device and status line */
 .hero-name { font-weight: 600; font-size: 14px; margin-top: 8px; }
 .hero-sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.device { margin: 0 auto; position: relative; }
-.device.mac { width: 92px; height: 58px; border-radius: 6px; border: 3px solid var(--text); opacity: 0.85; }
-.device.mac::after { content: ""; position: absolute; left: -14px; right: -14px; bottom: -9px; height: 5px; border-radius: 0 0 6px 6px; background: var(--text); }
+.device { margin: 0 auto; position: relative; transition: opacity 0.4s; }
 .device.phone { width: 38px; height: 70px; border-radius: 9px; border: 3px solid var(--text); opacity: 0.85; background: var(--phone-wall, none) center / cover; }
 .device.phone::after { content: ""; position: absolute; left: 11px; right: 11px; bottom: 4px; height: 3px; border-radius: 2px; background: var(--text); }
-.device.pc { width: 84px; height: 56px; border-radius: 4px; border: 3px solid var(--text); opacity: 0.85; }
-.device.pc::after { content: ""; position: absolute; left: 30px; right: 30px; bottom: -12px; height: 9px; border-bottom: 3px solid var(--text); border-left: 3px solid transparent; border-right: 3px solid transparent; }
-.hero-mid { text-align: center; padding: 0 8px; }
-.hero-link { height: 3px; border-radius: 2px; position: relative; overflow: hidden;
-  background: repeating-linear-gradient(90deg, var(--idle) 0 6px, transparent 6px 12px); background-size: 24px 3px;
-  animation: dash 1.6s linear infinite; transition: box-shadow 0.4s; }
-.hero-link.up { background: linear-gradient(90deg, var(--good), var(--accent)); animation: none; box-shadow: 0 0 8px rgba(48, 185, 77, 0.35); }
-.hero-pulse { display: none; }
-.hero-link.up .hero-pulse { display: block; position: absolute; top: 0; left: 0; width: 40px; height: 3px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.9), transparent); animation: travel 2.2s var(--ease) infinite; }
-@keyframes dash { to { background-position: 24px 0; } }
-@keyframes travel { from { left: -40px; } to { left: 100%; } }
-.device { transition: opacity 0.4s; }
-.hero-link-text { color: var(--muted); font-size: 12px; margin-top: 6px; font-variant-numeric: tabular-nums; }
 .hero-status { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--row-line); text-align: center; color: var(--muted); }
 .hero-status.bad { color: var(--bad); }
 .hero-actions { display: flex; justify-content: center; gap: 8px; margin-top: 10px; }
 .hero-actions[hidden] { display: none; }
+
 
 /* Cursor: layout picker */
 .layout { display: flex; align-items: center; gap: 24px; padding: 18px; }
@@ -149,10 +220,10 @@ body.setup #sidebar { display: none; }
 .how-steps { margin: 4px 16px 12px 36px; padding: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .how-steps li { margin: 4px 0; }
 .phone-hero-via { display: flex; align-items: center; gap: 10px; margin-top: 10px; color: var(--muted); font-size: 13px; }
-.app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; padding: 6px 10px 12px; max-height: 340px; overflow-y: auto; }
-.app-tile { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 8px 4px; border: 0; border-radius: 9px; background: none; cursor: default; }
-.app-tile:hover:not(:disabled) { background: var(--nav-hover); }
-.app-tile:disabled { opacity: 0.45; }
-.app-tile img { width: 40px; height: 40px; }
-.app-tile span { font-size: 11px; line-height: 1.25; text-align: center; max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+#page-phone .app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; padding: 6px 10px 12px; max-height: 340px; overflow-y: auto; }
+#page-phone .app-tile { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 8px 4px; border: 0; border-radius: 9px; background: none; cursor: default; }
+#page-phone .app-tile:hover:not(:disabled) { background: var(--nav-hover); }
+#page-phone .app-tile:disabled { opacity: 0.45; }
+#page-phone .app-tile img { width: 40px; height: 40px; }
+#page-phone .app-tile span { font-size: 11px; line-height: 1.25; text-align: center; max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .card .row input[type="search"] { flex: 1; width: 100%; }

@@ -1,7 +1,7 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! Who is connected to whom, as this device currently believes, so a crossing can chain.
 //!
-//! Reference: `shared/mesh.js` (`Roster`, `Mesh.rosterMessage`, `Mesh.known`). The message is
+//! Reference: `TwinDesk/ui/shared/mesh.js` (`Roster`, `Mesh.rosterMessage`, `Mesh.known`). The message is
 //! `mesh.roster` with `peers` (this device's direct links) and `members` (`{id, name, os}`), which
 //! is what lets a device that is not linked to them still list them ("pair once, meet everyone").
 //!
@@ -377,7 +377,7 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    /// `ui/shared/test/mesh-roster.js`, first block: direct links, symmetry, copies, dedupe.
+    /// `TwinDesk/ui/shared/test/mesh-roster.js`, first block: direct links, symmetry, copies, dedupe.
     #[test]
     fn the_roster_matches_the_reference_rules() {
         let mut r = Roster::new("A");

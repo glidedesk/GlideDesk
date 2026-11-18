@@ -1,5 +1,5 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
-// What plays on this phone, for the computer's Overview (its media controls, shared/nowplaying.js):
+// What plays on this phone, for the computer's Overview (its media controls, TwinDesk/ui/shared/nowplaying.js):
 // the app's media session — title, artist, its art, playing or paused, where it is — and Play,
 // Pause, Next, Previous and Seek from there. Android shows media sessions only to a notification
 // listener, so it's the full app's (the standard one says why: phone.media {none, why: 'listener'}).

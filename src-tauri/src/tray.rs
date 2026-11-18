@@ -123,8 +123,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             "cursor_sharing" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
-                full.kvm.linked = !full.kvm.linked;
-                full.kvm_state.linked = full.kvm.linked;
+                // The tray is another writer of the same master switch: it goes through the same
+                // function as `set_kvm`, or the page and the backend disagree about whether mouse
+                // and keyboard sharing are on.
+                let on = !full.kvm.linked;
+                crate::state::apply_input_sharing(&mut full.kvm, on);
+                // A switch that comes back on after every restart looks like it did nothing.
+                crate::pairstore::save_kvm(&full.kvm);
                 let snap = full.clone();
                 drop(full);
                 let _ = app.emit("state-change", snap);
@@ -133,6 +138,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.keyboard = !full.kvm.keyboard;
+                crate::pairstore::save_kvm(&full.kvm);
                 let snap = full.clone();
                 drop(full);
                 let _ = app.emit("state-change", snap);
@@ -141,7 +147,6 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.locked = !full.kvm.locked;
-                full.kvm_state.locked = full.kvm.locked;
                 let snap = full.clone();
                 drop(full);
                 let _ = app.emit("state-change", snap);
@@ -150,6 +155,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.drive_other = !full.kvm.drive_other;
+                crate::pairstore::save_kvm(&full.kvm);
                 let snap = full.clone();
                 drop(full);
                 let _ = app.emit("state-change", snap);
@@ -158,25 +164,29 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.be_driven = !full.kvm.be_driven;
+                crate::pairstore::save_kvm(&full.kvm);
                 let snap = full.clone();
                 drop(full);
                 let _ = app.emit("state-change", snap);
             }
             "share_screen" => {
+                // The tray is another control for the same switch, so it takes the same path as
+                // the Share page instead of flipping a field of its own: `apply_sharing` starts
+                // or stops the capture, tells the other computer, and pushes the new state.
                 let state = app.state::<AppState>();
-                let mut full = state.inner.write();
-                full.stream.share = if full.stream.share == "on" { "off".to_string() } else { "on".to_string() };
-                let snap = full.clone();
-                drop(full);
-                let _ = app.emit("state-change", snap);
+                let sharing = state.inner.read().pc_screen.mode != "off";
+                crate::streaming::apply_sharing(None, !sharing, &state, app);
             }
             "receive_screen" => {
+                // Likewise for watching: open the projection window and ask for the picture, or
+                // stop watching and tell the other computer it may stop sending.
                 let state = app.state::<AppState>();
-                let mut full = state.inner.write();
-                full.stream.state = if full.stream.state == "on" { "off".to_string() } else { "on".to_string() };
-                let snap = full.clone();
-                drop(full);
-                let _ = app.emit("state-change", snap);
+                let watching = state.inner.read().stream.watching;
+                if watching {
+                    crate::parity::stop_watching(&state, app);
+                } else if let Err(e) = crate::parity::open_monitor(state.clone(), app.clone()) {
+                    log::warn!("[Tray] cannot open the screen window: {}", e);
+                }
             }
             "share_clipboard" => {
                 let state = app.state::<AppState>();

@@ -576,6 +576,15 @@ pub fn start(app: AppHandle, network: NetworkManager) {
     });
 }
 
+/// Whether this tick should tell peers what is shared.
+///
+/// Never until the file server is actually listening: `port` is 0 until it binds, and a peer told
+/// about port 0 shows a folder it cannot open. After that, on any change, and again every second
+/// tick so a computer that has just started learns about a folder shared long ago.
+fn should_announce_folder(port: u16, last_sent: Option<&str>, key: &str, tick: u64) -> bool {
+    port != 0 && (last_sent != Some(key) || tick % 2 == 0)
+}
+
 /// Read what this computer is sharing, update the page's state, and tell the
 /// paired computer. Returns the key of what was said, so the same thing is not
 /// repeated every four seconds.
@@ -679,7 +688,9 @@ async fn announce(
     // Repeat now and then so a computer that has just started learns about a folder
     // that has been shared for a while. The packet is tiny; eight seconds keeps the
     // page honest without any work worth measuring.
-    let should_send = last_sent.as_deref() != Some(key.as_str()) || tick % 2 == 0;
+    // Announce only once the file server is actually listening. `port` is 0 until it binds,
+    // and a peer told about port 0 cannot open the folder: it would show as shared and fail.
+    let should_send = should_announce_folder(port, last_sent.as_deref(), &key, tick);
     if should_send {
         let peers: Vec<String> = network
             .get_active_clients_info()
@@ -875,6 +886,7 @@ pub async fn download_peer_file(app: AppHandle, path: String) -> Result<String, 
     {
         let mut s = state.inner.write();
         s.files.incoming.last = Some(crate::state::FilesEvent {
+            peer: String::new(),
             ok: true,
             name: dest
                 .file_name()
@@ -944,6 +956,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_folder_is_not_announced_before_the_server_binds() {
+        // §1.4: a `files.folder` packet sent while `port` is 0 names a folder the peer cannot open:
+        // it shows as shared and every click on it fails.
+        assert!(!should_announce_folder(0, None, "on|Shared|1|tok", 0), "port 0: never");
+        assert!(!should_announce_folder(0, None, "on|Shared|1|tok", 2), "port 0, repeat tick: still never");
+
+        // Bound and something changed: announce.
+        assert!(should_announce_folder(47123, None, "on|Shared|1|tok", 1));
+        assert!(should_announce_folder(47123, Some("off||0|tok"), "on|Shared|1|tok", 1));
+
+        // Bound and unchanged: only on the repeat tick, so a new peer hears about it soon.
+        assert!(!should_announce_folder(47123, Some("on|Shared|1|tok"), "on|Shared|1|tok", 1));
+        assert!(should_announce_folder(47123, Some("on|Shared|1|tok"), "on|Shared|1|tok", 2));
     }
 
     #[test]

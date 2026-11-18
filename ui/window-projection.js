@@ -74,11 +74,11 @@
   }
 
   function returnToSource() {
-    if (currentWindowId && window.macshare && window.macshare.returnWindow) {
-      window.macshare.returnWindow(currentWindowId).catch(console.error);
+    if (currentWindowId && window.glidedesk && window.glidedesk.returnWindow) {
+      window.glidedesk.returnWindow(currentWindowId).catch(console.error);
     }
-    if (window.macshare && window.macshare.hideProjectionWindow) {
-      window.macshare.hideProjectionWindow().catch(console.error);
+    if (window.glidedesk && window.glidedesk.hideProjectionWindow) {
+      window.glidedesk.hideProjectionWindow().catch(console.error);
     }
   }
 
@@ -91,13 +91,13 @@
     if (e.key === 'F11') {
       e.preventDefault();
       fullScreen = !fullScreen;
-      if (window.macshare && window.macshare.setProjectionFullscreen) {
-        window.macshare.setProjectionFullscreen(fullScreen).catch(() => {});
+      if (window.glidedesk && window.glidedesk.setProjectionFullscreen) {
+        window.glidedesk.setProjectionFullscreen(fullScreen).catch(() => {});
       }
     } else if (e.key === 'Escape' && fullScreen) {
       fullScreen = false;
-      if (window.macshare && window.macshare.setProjectionFullscreen) {
-        window.macshare.setProjectionFullscreen(false).catch(() => {});
+      if (window.glidedesk && window.glidedesk.setProjectionFullscreen) {
+        window.glidedesk.setProjectionFullscreen(false).catch(() => {});
       }
     }
   });
@@ -114,14 +114,14 @@
   });
 
   canvas.addEventListener('mousemove', (e) => {
-    if (!isFocused || !window.macshare || !window.macshare.sendWireMessage) return;
+    if (!isFocused || !window.glidedesk || !window.glidedesk.sendWireMessage) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
     lastX = e.clientX;
     lastY = e.clientY;
 
     if (dx !== 0 || dy !== 0) {
-      window.macshare.sendWireMessage({
+      window.glidedesk.sendWireMessage({
         t: 'k.mm',
         dx: dx,
         dy: dy,
@@ -130,27 +130,27 @@
   });
 
   canvas.addEventListener('mousedown', (e) => {
-    if (!window.macshare || !window.macshare.sendWireMessage) return;
+    if (!window.glidedesk || !window.glidedesk.sendWireMessage) return;
     const btn = e.button === 0 ? 0 : e.button === 2 ? 1 : 2;
-    window.macshare.sendWireMessage({
+    window.glidedesk.sendWireMessage({
       t: 'k.md',
       b: btn,
     }).catch(() => {});
   });
 
   canvas.addEventListener('mouseup', (e) => {
-    if (!window.macshare || !window.macshare.sendWireMessage) return;
+    if (!window.glidedesk || !window.glidedesk.sendWireMessage) return;
     const btn = e.button === 0 ? 0 : e.button === 2 ? 1 : 2;
-    window.macshare.sendWireMessage({
+    window.glidedesk.sendWireMessage({
       t: 'k.mu',
       b: btn,
     }).catch(() => {});
   });
 
   canvas.addEventListener('wheel', (e) => {
-    if (!window.macshare || !window.macshare.sendWireMessage) return;
+    if (!window.glidedesk || !window.glidedesk.sendWireMessage) return;
     e.preventDefault();
-    window.macshare.sendWireMessage({
+    window.glidedesk.sendWireMessage({
       t: 'k.wh',
       dx: -e.deltaX,
       dy: -e.deltaY,
@@ -162,16 +162,16 @@
   });
 
   window.addEventListener('keydown', (e) => {
-    if (!isFocused || !window.macshare || !window.macshare.sendWireMessage) return;
-    window.macshare.sendWireMessage({
+    if (!isFocused || !window.glidedesk || !window.glidedesk.sendWireMessage) return;
+    window.glidedesk.sendWireMessage({
       t: 'k.kd',
       vk: e.keyCode,
     }).catch(() => {});
   });
 
   window.addEventListener('keyup', (e) => {
-    if (!isFocused || !window.macshare || !window.macshare.sendWireMessage) return;
-    window.macshare.sendWireMessage({
+    if (!isFocused || !window.glidedesk || !window.glidedesk.sendWireMessage) return;
+    window.glidedesk.sendWireMessage({
       t: 'k.ku',
       vk: e.keyCode,
     }).catch(() => {});
@@ -189,10 +189,10 @@
   }
 
   // Register Tauri event listeners
-  if (window.macshare) {
+  if (window.glidedesk) {
     // The other computer's screen, one picture per frame.
-    if (window.macshare.onScreenReceived) {
-      window.macshare.onScreenReceived((payload) => {
+    if (window.glidedesk.onScreenReceived) {
+      window.glidedesk.onScreenReceived((payload) => {
         const src = payload && (payload.frame || payload.png || payload.data);
         if (!src || typeof src !== 'string' || src.indexOf('data:image/') !== 0) return;
         const img = new Image();
@@ -208,17 +208,17 @@
         img.src = src;
       });
     }
-    if (window.macshare.onProjectionSetup) {
-      window.macshare.onProjectionSetup((payload) => updateProjection(payload));
+    if (window.glidedesk.onProjectionSetup) {
+      window.glidedesk.onProjectionSetup((payload) => updateProjection(payload));
     }
-    if (window.macshare.onWindowHandoffOffer) {
-      window.macshare.onWindowHandoffOffer((payload) => updateProjection(payload));
+    if (window.glidedesk.onWindowHandoffOffer) {
+      window.glidedesk.onWindowHandoffOffer((payload) => updateProjection(payload));
     }
-    if (window.macshare.onWindowHandoffReturn) {
-      window.macshare.onWindowHandoffReturn((payload) => {
+    if (window.glidedesk.onWindowHandoffReturn) {
+      window.glidedesk.onWindowHandoffReturn((payload) => {
         if (!payload || payload.id === currentWindowId) {
-          if (window.macshare.hideProjectionWindow) {
-            window.macshare.hideProjectionWindow();
+          if (window.glidedesk.hideProjectionWindow) {
+            window.glidedesk.hideProjectionWindow();
           }
         }
       });

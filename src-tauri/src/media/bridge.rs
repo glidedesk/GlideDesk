@@ -70,7 +70,6 @@ impl NativeBridgeManager {
                         audio_chs: Some(crate::media::audio::CHANNELS),
                         ..Default::default()
                     };
-                    let _ = app_audio.emit("media-audio-stream", &msg);
                     if let Some(net) = app_audio.try_state::<NetworkManager>() {
                         net.send_packet(msg).await;
                     }

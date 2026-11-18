@@ -25,8 +25,11 @@ UI.tab({
     const act = (a, extra = {}) => api.hub({ do: 'call', a, ...extra });
     const answer = UI.button('Answer', () => act('answer'), 'primary');
     const decline = UI.button('Decline', () => act('end'), 'danger');
-    const mute = UI.button('Mute', () => act('mute', { on: !(UI.state.hub && UI.state.hub.muted) }));
-    const where = UI.button('Sound here', () => api.hub({ do: 'audio', a: UI.state.hub.audio && UI.state.hub.audio.here ? 'phone' : 'here' }));
+    const mute = UI.button('Mute', () => act('mute', { on: !(UI.state && UI.state.hub && UI.state.hub.muted) }));
+    const where = UI.button('Sound here', () => {
+      const a = UI.state && UI.state.hub && UI.state.hub.audio;
+      api.hub({ do: 'audio', a: a && a.here ? 'phone' : 'here' });
+    });
     const end = UI.button('End', () => act('end'), 'danger');
     const nowRow = el('div', { class: 'row hub-call' }, [avatarSlot, el('div', { class: 'text' }, [who, sub]), el('div', { class: 'controls' }, [mute, where, decline, end, answer])]);
     const nowCard = UI.card('Now', [nowRow]);
@@ -177,7 +180,14 @@ UI.tab({
 
     let loaded = false;
     let hadCall = false;
-    const canContacts = (s) => UI.hubReady(s, 'calls') && !(s.hub.perm.calls.missing || []).includes('contacts');
+    // `perm` is the phone's own answer, capability by capability: a phone that supports calls but
+    // not messages sends no `perm.messages`, so each lookup is guarded rather than assuming the
+    // whole object arrived.
+    const permOf = (s, what) => {
+      const p = s && s.hub && s.hub.perm;
+      return (p && p[what]) || {};
+    };
+    const canContacts = (s) => UI.hubReady(s, 'calls') && !(permOf(s, 'calls').missing || []).includes('contacts');
     let loadedAt = 0;
     const load = () => {
       loaded = true;
@@ -228,12 +238,11 @@ UI.tab({
       }
       dialCard.hidden = !ready;
       contactsCard.hidden = !canContacts(s);
-      recentCard.hidden = !ready || !(h.perm && !(h.perm.calls.missing || []).includes('numbers'));
+      recentCard.hidden = !ready || !!(permOf(s, 'calls').missing || []).includes('numbers');
 
       // Sound
       soundCard.hidden = !h.calls || !h.canAudio;
       audioSw.set(!!h.callAudio);
-      audioRow.setHint(h.audioLimit || '');
       const a = h.audio;
       const bt = h.perm && h.perm.bt;
       let status = '';

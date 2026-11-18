@@ -139,7 +139,7 @@ and behaves as a proper background/tray application on macOS, Windows, and Linux
 - **Pure-Rust Linux X11 screen capture.** Screen capture on Linux is implemented via `x11rb`
   using `xproto::get_image` (`ZPixmap`) with automatic color-channel normalization and
   auto-stop / graceful health degradation on lost X connection (5 consecutive errors).
-  Wayland limitations are documented in `docs/linux.md`.
+  Wayland limitations are documented in `../docs/linux.md`.
 - **Native off-screen window parking and hit testing.** Real window parking at
   `(-32000, -32000)`, window restore, and hit testing (`find_window_at_point`) are implemented
   for macOS (`CGWindowListCopyWindowInfo` + `AXUIElement`) and Linux (`x11rb` `query_tree` +

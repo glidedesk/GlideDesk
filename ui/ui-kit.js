@@ -32,10 +32,11 @@ const ICONS = {
   camera: 'M2.5 6h10v8h-10z M12.5 8.5l5-2.5v8l-5-2.5', // a video camera: Camera
   remote: 'M7 2.5h6v15H7z M10 5.2v.1 M8.6 8.5h2.8 M8.6 11h2.8 M8.6 13.5h2.8', // a remote control: Remote
   multi: 'M2 5h9v6.5H2z M5 14h3 M6.5 11.5V14 M13 4h5v12h-5z M15 13.5h1', // a computer and a phone: Multi-device
+  chev: 'M5 7.5 10 12.5 15 7.5', // a disclosure chevron: collapse, open
 };
 
 const UI = {
-  api: window.macshare,
+  api: window.glidedesk,
   P: window.MacShareProtocol,
   tabs: [],
   state: null,
@@ -181,6 +182,72 @@ const UI = {
     return n;
   },
 
+  // ---- the card grammar the reference uses: a tile, a hero, a dashed empty state ----
+  // A pale tint of the glyph's own hue with the glyph at full strength: the one construction
+  // LinkMyMac uses for every coloured square (evidence/tokens.md).
+  tile(iconName, tint = '', size = '') {
+    const t = UI.el('span', { class: `icon-tile ${size}`.trim() }, [UI.icon(iconName)]);
+    if (tint) t.style.setProperty('--tint', tint);
+    return t;
+  },
+
+  // A pill. With an onClick it is a button (header actions, hero actions); without, a label.
+  chip(label, onClick, kind = '') {
+    const cls = `chip ${kind}`.trim();
+    if (!onClick) return UI.el('span', { class: cls, text: label });
+    const b = UI.el('button', { class: cls, text: label, attrs: { type: 'button' } });
+    b.onclick = onClick;
+    return b;
+  },
+
+  // The tinted hero: big tile, a title, one sentence, an optional trailing action.
+  // Returns the card with .titleText / .text so a render can rewrite them.
+  hero({ icon = 'phone', tint = '', title = '', text = '', action = null } = {}) {
+    const h = UI.el('div', { class: 'hero-card' });
+    const body = UI.el('div', { class: 'hero-body' }, [
+      UI.el('h2', { text: title }),
+      UI.el('p', { text: text }),
+    ]);
+    h.append(UI.tile(icon, tint, 'lg'), body);
+    if (action) h.append(action);
+    h.body = body;
+    h.titleText = body.querySelector('h2');
+    h.text = body.querySelector('p');
+    h.set = (t, s) => {
+      if (t != null) h.titleText.textContent = UI.fill(t);
+      if (s != null) h.text.textContent = UI.fill(s);
+      h.text.hidden = !h.text.textContent;
+    };
+    return h;
+  },
+
+  // The dashed empty state: same shape, a quieter border, nothing to configure yet.
+  emptyCard({ icon = 'doc', tint = '', title = '', text = '', action = null } = {}) {
+    const c = UI.el('div', { class: 'empty-card' });
+    const body = UI.el('div', { class: 'hero-body' }, [
+      UI.el('h2', { text: title }),
+      UI.el('p', { text: text }),
+    ]);
+    c.append(UI.tile(icon, tint, 'lg'), body);
+    if (action) c.append(action);
+    c.body = body;
+    c.titleText = body.querySelector('h2');
+    c.text = body.querySelector('p');
+    c.set = (t, s) => {
+      if (t != null) c.titleText.textContent = UI.fill(t);
+      if (s != null) c.text.textContent = UI.fill(s);
+      c.text.hidden = !c.text.textContent;
+    };
+    return c;
+  },
+
+  // A heading with an optional trailing control, the way "Recent activity" and its switch sit.
+  sectionTitle(text, trailing = null) {
+    const row = UI.el('div', { class: 'section-title' }, [UI.el('h2', { text })]);
+    if (trailing) row.append(UI.el('div', { class: 'actions' }, [].concat(trailing).map((t) => (t && t.el) || t)));
+    return row;
+  },
+
   ago(ts) {
     if (!ts) return 'never';
     const s = Math.round((Date.now() - ts) / 1000);
@@ -232,8 +299,8 @@ const UI = {
   },
 
   // Live Details card: labels → value cells. set({label: text}) fills
-  // them; rows without a value are hidden.
-  details(labels) {
+  // them; rows without a value are hidden. The title defaults to "Details".
+  details(labels, title = 'Details') {
     const vals = {};
     const rows = labels.map((label) => {
       const r = UI.row(label, '');
@@ -241,7 +308,7 @@ const UI = {
       r.querySelector('.controls').append(vals[label]);
       return r;
     });
-    const card = UI.card('Details', rows);
+    const card = UI.card(title, rows);
     card.set = (map) => labels.forEach((label, i) => {
       const t = map[label];
       vals[label].textContent = t == null ? '' : String(t);
@@ -322,8 +389,7 @@ const UI = {
   },
 
   isPhone: (s) => !!(s && (
-    (s.session && s.session.os === 'android') ||
-    (s.phone && (s.phone.connected || s.phone.state === 'connected')) ||
+    (s.phone && s.phone.connected) ||
     (s.peer && s.peer.os === 'android' && s.link && s.link.state === 'connected') ||
     (s.client && s.client.os === 'android') ||
     (Array.isArray(s.clients) && s.clients.some((c) => c && c.os === 'android'))
@@ -429,7 +495,7 @@ const UI = {
     return UI.P.hotkeyName((s && s.keys && s.keys.hotkey) || 'AltRight', 'win');
   },
 
-  // Cursor tab › Cursor lock (shared/cursorlock.js): the switch is not a setting, it lasts until the
+  // Cursor tab › Cursor lock (TwinDesk/ui/shared/cursorlock.js): the switch is not a setting, it lasts until the
   // pointer is moved some other way; the lock key is (settings.keys.lockKeys).
   cursorLock() {
     const lock = UI.switch((v) => UI.api.setKvm({ locked: v }), { label: 'Lock the cursor' });
@@ -476,7 +542,7 @@ const UI = {
   },
 
   go(id) {
-    window.dispatchEvent(new CustomEvent('macshare-go', { detail: id }));
+    window.dispatchEvent(new CustomEvent('glidedesk-go', { detail: id }));
   },
 };
 

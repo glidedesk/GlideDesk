@@ -81,7 +81,7 @@ struct PairFile {
     peer_fingerprints: HashMap<String, String>,
     /// Every device this app has paired with, so a desk of several screens comes back after a
     /// restart without a new code on each one. Additive: an older build reads `paired` as it
-    /// always did and ignores this list (`specs/001-multi-device-mesh`, pairs.json stays the single
+    /// always did and ignores this list (`../specs/001-multi-device-mesh`, pairs.json stays the single
     /// source of pairing trust).
     #[serde(default)]
     peers: Vec<StoredPeer>,
@@ -179,10 +179,23 @@ pub struct FilesFile {
     pub drop_to_mac: bool,
 }
 
+/// The text of a store file, without a leading byte-order mark.
+///
+/// This app writes these files as UTF-8 with no BOM, but they are also edited by other tools —
+/// on Windows, PowerShell 5.1's `Set-Content -Encoding UTF8` puts a BOM in front, and a BOM makes
+/// `serde_json` fail on its very first byte. That failure is silent by design (an unreadable
+/// store means "no preferences yet"), which is right for a corrupt file and wrong for a BOM: on
+/// 2026-11-17 a BOM in the PC's `pairs.json` dropped every pairing, so the app logged one warning
+/// and then refused every device that dialled it (`T076`).
+fn read_stripped(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+
 /// The last Files page choices, if any were ever made.
 pub fn load_files() -> Option<FilesFile> {
     let path = files_path();
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_stripped(&path)?;
     match serde_json::from_str::<FilesFile>(&text) {
         Ok(f) => Some(f),
         Err(e) => {
@@ -236,7 +249,7 @@ pub struct NetFile {
 /// The last Bluetooth choices, if any were ever made.
 pub fn load_net() -> Option<NetFile> {
     let path = net_path();
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_stripped(&path)?;
     match serde_json::from_str::<NetFile>(&text) {
         Ok(n) => Some(n),
         Err(e) => {
@@ -282,26 +295,88 @@ pub fn kvm_path() -> PathBuf {
     p
 }
 
+/// The KVM preferences kept across restarts (`kvm.json`).
+///
+/// The reference persists its whole `kvm` settings object (`TwinDesk/mac/store.js`, the `kvm` key
+/// merged over `DEFAULT_SETTINGS`). This is that set minus the three fields that are not
+/// preferences: `locked` is a momentary toggle, `pcSide` is owned by `layout.json`, and
+/// `peerScreen` is learned from the other machine each session.
+///
+/// `#[serde(default)]` is on the container, so a `kvm.json` written by an older build — or one
+/// with a key removed — fills the missing keys from `Default`, which is `KvmSettings::default()`.
+/// That is what makes "absent" mean the old behaviour instead of `false` or `0.0`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KvmFile {
-    #[serde(default = "one")]
     pub speed: f32,
-    #[serde(rename = "reverseScroll", default)]
+    #[serde(rename = "reverseScroll")]
     pub reverse_scroll: bool,
-    #[serde(default = "yes")]
     pub gestures: bool,
-    #[serde(rename = "resistanceMs", default)]
+    #[serde(rename = "resistanceMs")]
     pub resistance_ms: u32,
+    pub mouse: bool,
+    pub keyboard: bool,
+    pub linked: bool,
+    #[serde(rename = "beDriven")]
+    pub be_driven: bool,
+    #[serde(rename = "driveOther")]
+    pub drive_other: bool,
+    #[serde(rename = "hotkeySwitch")]
+    pub hotkey_switch: bool,
+    #[serde(rename = "lockScreen")]
+    pub lock_screen: bool,
+    pub ble: bool,
 }
 
-fn one() -> f32 {
-    1.0
+impl Default for KvmFile {
+    /// Exactly the values `KvmSettings::default()` starts from, so a missing key in the file is
+    /// the same thing as never having moved that control.
+    fn default() -> Self {
+        Self::from_settings(&crate::state::KvmSettings::default())
+    }
+}
+
+impl KvmFile {
+    /// The persisted subset of the live settings.
+    pub fn from_settings(kvm: &crate::state::KvmSettings) -> Self {
+        Self {
+            speed: kvm.speed,
+            reverse_scroll: kvm.reverse_scroll,
+            gestures: kvm.gestures,
+            resistance_ms: kvm.resistance_ms,
+            mouse: kvm.mouse,
+            keyboard: kvm.keyboard,
+            linked: kvm.linked,
+            be_driven: kvm.be_driven,
+            drive_other: kvm.drive_other,
+            hotkey_switch: kvm.hotkey_switch,
+            lock_screen: kvm.lock_screen,
+            ble: kvm.ble,
+        }
+    }
+
+    /// Put the stored preferences back. The three fields this file does not hold are left alone:
+    /// `locked` belongs to this session, `pcSide` to `layout.json`, `peerScreen` to the peer.
+    pub fn apply(&self, kvm: &mut crate::state::KvmSettings) {
+        kvm.speed = self.speed;
+        kvm.reverse_scroll = self.reverse_scroll;
+        kvm.gestures = self.gestures;
+        kvm.resistance_ms = self.resistance_ms;
+        kvm.mouse = self.mouse;
+        kvm.keyboard = self.keyboard;
+        kvm.linked = self.linked;
+        kvm.be_driven = self.be_driven;
+        kvm.drive_other = self.drive_other;
+        kvm.hotkey_switch = self.hotkey_switch;
+        kvm.lock_screen = self.lock_screen;
+        kvm.ble = self.ble;
+    }
 }
 
 /// The last pointer settings, if any were ever made.
 pub fn load_kvm() -> Option<KvmFile> {
     let path = kvm_path();
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_stripped(&path)?;
     match serde_json::from_str::<KvmFile>(&text) {
         Ok(k) => Some(k),
         Err(e) => {
@@ -320,12 +395,7 @@ pub fn save_kvm(kvm: &crate::state::KvmSettings) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let file = KvmFile {
-        speed: kvm.speed,
-        reverse_scroll: kvm.reverse_scroll,
-        gestures: kvm.gestures,
-        resistance_ms: kvm.resistance_ms,
-    };
+    let file = KvmFile::from_settings(kvm);
     match serde_json::to_string_pretty(&file) {
         Ok(text) => {
             if let Err(e) = std::fs::write(&path, text) {
@@ -333,6 +403,75 @@ pub fn save_kvm(kvm: &crate::state::KvmSettings) {
             }
         }
         Err(e) => log::warn!("[KVM] Could not encode pointer settings: {}", e),
+    }
+}
+
+/// Where the App switches are kept. `state.rs` says these are kept "so switches survive a
+/// restart", but until T082 nothing wrote them anywhere and every launch started from
+/// `AppUiState::default()` — the popup switch turned off came back on after a restart.
+pub fn app_path() -> PathBuf {
+    let mut p = store_path();
+    p.set_file_name("app.json");
+    p
+}
+
+/// The App switches as written to disk. Only choices belong here: a field that is learned
+/// from the other computer or is true only while something runs would fight the code that
+/// owns it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppFile {
+    pub hud: bool,
+}
+
+impl Default for AppFile {
+    /// The same values `AppUiState::default()` starts from, so a missing key in the file
+    /// means the default behaviour rather than `false`.
+    fn default() -> Self {
+        Self::from_state(&crate::state::AppUiState::default())
+    }
+}
+
+impl AppFile {
+    pub fn from_state(app: &crate::state::AppUiState) -> Self {
+        Self { hud: app.hud }
+    }
+
+    pub fn apply(&self, app: &mut crate::state::AppUiState) {
+        app.hud = self.hud;
+    }
+}
+
+/// The last App switches, if any were ever moved.
+pub fn load_app() -> Option<AppFile> {
+    let path = app_path();
+    let text = read_stripped(&path)?;
+    match serde_json::from_str::<AppFile>(&text) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            log::warn!("[App] Ignoring unreadable {}: {}", path.display(), e);
+            None
+        }
+    }
+}
+
+/// Remember the App switches, so a restart comes back as the person left them.
+pub fn save_app(app: &crate::state::AppUiState) {
+    if cfg!(test) {
+        return; // tests never touch the developer's real files
+    }
+    let path = app_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = AppFile::from_state(app);
+    match serde_json::to_string_pretty(&file) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(&path, text) {
+                log::warn!("[App] Could not write {}: {}", path.display(), e);
+            }
+        }
+        Err(e) => log::warn!("[App] Could not encode the App switches: {}", e),
     }
 }
 
@@ -362,7 +501,7 @@ fn default_layout_side() -> String {
 /// The last arrangement chosen, if one was ever chosen: the two-device seam and the per-device
 /// edges, which share the file so a restart comes back on the same screen.
 pub fn load_layout() -> Option<(String, f64, crate::mesh::Edges)> {
-    let text = std::fs::read_to_string(layout_path()).ok()?;
+    let text = read_stripped(&layout_path())?;
     match serde_json::from_str::<LayoutFile>(&text) {
         Ok(f) => Some((f.side, f.along, f.edges.normalize())),
         Err(e) => {
@@ -479,7 +618,7 @@ fn write_file(file: &PairFile) {
 
 fn read_file() -> PairFile {
     let path = store_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = read_stripped(&path) else {
         return PairFile::default();
     };
     match serde_json::from_str::<PairFile>(&text) {
@@ -603,5 +742,140 @@ mod tests {
         let all: NetFile =
             serde_json::from_str(r#"{"ble":true,"blePc":true,"bleWifiOff":false}"#).unwrap();
         assert!(all.ble && all.ble_pc && !all.ble_wifi_off);
+    }
+
+    #[test]
+    fn every_kvm_preference_survives_a_round_trip() {
+        // §T026: `kvm.json` held four of the switches, so the Keyboard tab's and the Cursor
+        // tab's other controls came back at their defaults after every restart even though the
+        // page had written them. This parses what `save_kvm` writes and applies it, which is the
+        // whole path minus the file system.
+        let mut kvm = crate::state::KvmSettings::default();
+        kvm.speed = 1.75;
+        kvm.reverse_scroll = true;
+        kvm.gestures = false;
+        kvm.resistance_ms = 250;
+        kvm.mouse = false;
+        kvm.keyboard = false;
+        kvm.linked = false;
+        kvm.be_driven = false;
+        kvm.drive_other = false;
+        kvm.hotkey_switch = true;
+        kvm.lock_screen = false;
+        kvm.ble = false;
+
+        // Not preferences: writing them must not put them in the file at all.
+        kvm.locked = true;
+        kvm.pc_side = Some("top".to_string());
+        kvm.peer_screen = Some((2560.0, 1440.0));
+
+        let text = serde_json::to_string(&KvmFile::from_settings(&kvm)).expect("encode kvm.json");
+        let parsed: KvmFile = serde_json::from_str(&text).expect("decode kvm.json");
+
+        let mut back = crate::state::KvmSettings::default();
+        parsed.apply(&mut back);
+
+        assert_eq!(back.speed, 1.75);
+        assert!(back.reverse_scroll);
+        assert!(!back.gestures);
+        assert_eq!(back.resistance_ms, 250);
+        assert!(!back.mouse);
+        assert!(!back.keyboard);
+        assert!(!back.linked);
+        assert!(!back.be_driven);
+        assert!(!back.drive_other);
+        assert!(back.hotkey_switch);
+        assert!(!back.lock_screen);
+        assert!(!back.ble);
+
+        // The three fields the file does not own keep what the session had.
+        assert!(!back.locked, "`locked` is a momentary toggle, not a stored preference");
+        assert_eq!(
+            back.pc_side,
+            crate::state::KvmSettings::default().pc_side,
+            "`pc_screen` is stored in layout.json"
+        );
+        assert_eq!(back.peer_screen, None, "the peer's size is learned each session");
+
+        for absent in ["locked", "pcSide", "peerScreen"] {
+            assert!(
+                !text.contains(absent),
+                "{absent} must not be written to kvm.json: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kvm_json_from_before_a_switch_existed_still_loads() {
+        // The file this replaces had exactly these four keys. Every key added since must default
+        // to the old behaviour, not to `false` — an upgrade must not silently stop input sharing.
+        let old = r#"{"speed":1.5,"reverseScroll":true,"gestures":false,"resistanceMs":40}"#;
+        let file: KvmFile = serde_json::from_str(old).expect("the old file still parses");
+
+        assert_eq!(file.speed, 1.5);
+        assert!(file.reverse_scroll);
+        assert!(!file.gestures);
+        assert_eq!(file.resistance_ms, 40);
+        assert!(file.mouse, "absent `mouse` is the default, not off");
+        assert!(file.keyboard);
+        assert!(file.linked);
+        assert!(file.be_driven);
+        assert!(file.drive_other);
+        assert!(!file.hotkey_switch);
+        assert!(file.lock_screen);
+        assert!(file.ble);
+
+        let mut kvm = crate::state::KvmSettings::default();
+        crate::state::apply_input_sharing(&mut kvm, false);
+        file.apply(&mut kvm);
+        assert!(kvm.linked && kvm.mouse, "the stored value is what wins");
+    }
+
+    #[test]
+    fn a_pairs_file_with_a_byte_order_mark_still_loads() {
+        // `T076`, found on the Windows PC: PowerShell 5.1 writes UTF-8 with a BOM by default, and
+        // `serde_json` refuses the first byte. The whole pairing file was dropped — every peer
+        // became "unauthenticated" — while the app's only trace was one warning at startup.
+        let dir = std::env::temp_dir().join(format!(
+            "glidedesk-bom-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairs.json");
+        let body = r#"{"paired":{"macId":"vasanth","token":"BEAM_AUTH_V1:aa:bb"}}"#;
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(body.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let text = read_stripped(&path).expect("a file with a BOM is still a file");
+        let parsed: PairFile = serde_json::from_str(&text).expect("the BOM is not part of the JSON");
+        let paired = parsed.paired.expect("the pairing survived");
+        assert_eq!(paired.token.as_deref(), Some("BEAM_AUTH_V1:aa:bb"));
+        assert_eq!(paired.mac_id, "vasanth");
+
+        // A BOM-free file is unchanged, byte for byte.
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(read_stripped(&path).as_deref(), Some(body));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_switch_round_trips_through_the_store_file() {
+        // T082: the General page's switch is a choice. The file is the only thing that
+        // survives a restart, so a switch turned off has to come back off.
+        let mut off = crate::state::AppUiState::default();
+        off.hud = false;
+        let text = serde_json::to_string(&AppFile::from_state(&off)).unwrap();
+        let back: AppFile = serde_json::from_str(&text).unwrap();
+        let mut loaded = crate::state::AppUiState::default();
+        back.apply(&mut loaded);
+        assert!(!loaded.hud, "a switch stored as off must load as off");
+
+        // A file written before the key existed, or emptied by hand, keeps the default
+        // instead of reading as `false` — the same rule `kvm.json` follows.
+        let older: AppFile = serde_json::from_str("{}").unwrap();
+        assert!(older.hud);
+        assert!(AppFile::default().hud);
     }
 }

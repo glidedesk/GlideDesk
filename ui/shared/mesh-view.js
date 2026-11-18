@@ -3,7 +3,7 @@
 //
 // Pure: no DOM, no sockets, so the rules are tested (shared/test/ui-multi.js) and the page only
 // renders what is computed here. Two devices are what makes the mesh worth a page at all: with one,
-// the app is the two-device app and the tab must not exist (specs/001-multi-device-mesh, FR-003).
+// the app is the two-device app and the tab must not exist (../specs/001-multi-device-mesh, FR-003).
 //
 // The wording mirrors `refusal_text` in src-tauri/src/mesh/mod.rs. The app sends a sentence over the
 // wire for the device that was refused; this file words the reasons the page reads from state. If

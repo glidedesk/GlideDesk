@@ -26,10 +26,10 @@
   UI.hubAsk = (msg) => UI.api.hub({ do: 'send', msg });
 
   // The folder saved files go to here, by its name: General › Received files on Windows and Linux
-  // (files.received, the one in use), Files › Save to on the Mac (files.folder, '' = Downloads).
+  // (files.received, the one in use), Files › Save to on the Mac (files.receivedFolder, '' = Downloads).
   UI.receivedName = (s) => {
     const f = (s && s.files) || {};
-    const dir = f.received || f.folder || '';
+    const dir = f.received || f.receivedFolder || '';
     return dir ? dir.split(/[\\/]/).filter(Boolean).pop() || dir : 'Downloads';
   };
 
@@ -52,7 +52,9 @@
     row.setHint('Only available over Wi-Fi: you’re connected over Bluetooth. Connect with Wi-Fi Direct, or join the same Wi-Fi network.');
     return true;
   };
-  UI.onBle = (s) => !!(s && ((s.client && s.client.transport === 'ble') || (s.net && s.net.transport === 'ble')));
+  // `s.net.transport` is the session's transport; `PeerInfo` has no transport field, so the
+  // old read off `s.client` could never be true.
+  UI.onBle = (s) => !!(s && s.net && s.net.transport === 'ble');
   // How the session runs, for the status lines: Bluetooth; a Wi-Fi Direct link (or a phone's
   // hotspot) made for a file or a screen, which goes again by itself ("Temporary"), or asked for
   // with Connect with Wi-Fi Direct on either side; else the same network.
@@ -81,8 +83,29 @@
   };
 
   // The selected device changed (the sidebar's device list): a page that loaded data of the previous
-  // device drops it and loads the new one's (fn runs after UI.state is the new device's).
-  UI.onDeviceChange = (fn) => { window.addEventListener('glidedesk-device', fn); window.addEventListener('GlideDesk-device', fn); };
+  // device drops it and loads the new one's.
+  //
+  // Four pages subscribe (calls, messages, media, files) and this used to be an empty function, so
+  // they kept the previous phone's call log, conversations, photos and folders when a different
+  // phone connected. `UI.noteDevice` is called from the render loop with the connected phone's id;
+  // the first call is not a change, because nothing has been loaded yet.
+  const deviceListeners = [];
+  let deviceId = null;
+  UI.onDeviceChange = (fn) => deviceListeners.push(fn);
+  UI.noteDevice = (id) => {
+    const next = id || '';
+    if (next === deviceId) return;
+    const first = deviceId === null;
+    deviceId = next;
+    if (first) return;
+    for (const fn of deviceListeners) {
+      try {
+        fn(next);
+      } catch (e) {
+        console.error('onDeviceChange error:', e);
+      }
+    }
+  };
 
   // page shown / hidden (the shells toggle `hidden`).
   UI.onShown = (page, fn) => {
@@ -110,7 +133,10 @@
     const render = (s) => {
       const h = s.hub || {};
       const phone = UI.phoneName(s);
-      const st = h.perm && h.perm[what];
+      // `perm` is indexed by capability: a phone that supports Calls but not Messages sends no
+      // `perm.messages`, and reading `.perm` off the missing entry threw, taking the whole render
+      // (and every other listener on that push) down with it.
+      const st = (h.perm && h.perm[what]) || {};
       let msg = '', kind = 'info', canAllow = false, canInstall = false;
       if (!h[what]) msg = `Off. When you switch it on, ${phone} asks for what it needs.`;
       else if (!h.connected) msg = `Connect ${phone} to use ${LABEL[what]}: click it at the top of the sidebar.`;

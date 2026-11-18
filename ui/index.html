@@ -10,17 +10,25 @@
   <link rel="stylesheet" href="shared/phonehub.css">
 </head>
 <body>
-  <nav id="sidebar" aria-label="Sections">
+  <!-- The window: one floating sidebar card, a scrolling content column. LinkMyMac's proportions
+       (../specs/004-linkmymac-ui-redesign/evidence/tokens.md), GlideDesk's green. -->
+  <aside id="sidebar">
     <div class="identity">
-      <div class="app-mark" aria-hidden="true"></div>
-      <div class="who">
-        <div class="app-name">GlideDesk</div>
-        <div class="peer"><span id="peer-dot" class="dot"></span><span id="peer-text">Not paired</span></div>
-      </div>
+      <button class="identity-main" id="identity-main" aria-expanded="true" aria-controls="phones" title="Show connected devices">
+        <span class="app-mark" aria-hidden="true"></span>
+        <span class="who">
+          <span class="app-name">GlideDesk</span>
+          <span class="disclosure" aria-hidden="true"></span>
+        </span>
+      </button>
+      <!-- State, at a glance: the dot and the sentence the shell already composes. -->
+      <div class="status-pill"><span id="peer-dot" class="dot"></span><span id="peer-text">Not paired</span></div>
+      <!-- The one action that changes the state: pair, allow, connect again, or the device. -->
+      <button id="primary-action"><span class="pa-ico" id="pa-ico"></span><span class="pa-text" id="pa-text">Pair a device</span></button>
+      <div id="phones"></div>
     </div>
-    <div id="phones"></div>
-    <ul id="nav" role="tablist"></ul>
-  </nav>
+    <nav id="nav" aria-label="Sections"></nav>
+  </aside>
 
   <main id="content">
     <section id="banner" class="banner" hidden>
@@ -34,11 +42,13 @@
         <button id="pair-cancel" class="btn">Cancel</button>
       </div>
     </section>
+    <div id="setup-slot"></div>
     <div id="pages"></div>
   </main>
 
   <script src="shared/protocol.js"></script>
   <script src="shared/tauri-bridge.js"></script>
+  <script src="nav-model.js"></script>
   <script src="ui-kit.js"></script>
   <script src="shared/ui-nowplaying.js"></script>
   <script src="ui-overview.js"></script>

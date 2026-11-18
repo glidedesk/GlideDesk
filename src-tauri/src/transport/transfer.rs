@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use parking_lot::RwLock;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 pub const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB streaming chunk size
 
@@ -336,7 +336,7 @@ pub async fn cancel_transfer_task(
     batch_id: String,
     mgr: State<'_, TransferManager>,
     network: State<'_, crate::network::NetworkManager>,
-    app: AppHandle,
+    _app: AppHandle,
 ) -> Result<(), String> {
     log::info!("[Transfer] Cancelling transfer task: {}", batch_id);
     let peer_dest = {
@@ -353,7 +353,6 @@ pub async fn cancel_transfer_task(
             ..Default::default()
         };
         network.send_packet(cancel_msg).await;
-        let _ = app.emit("transfer-cancelled", &serde_json::json!({ "batch_id": batch_id }));
         Ok(())
     } else {
         Err(format!("Batch '{}' not found", batch_id))

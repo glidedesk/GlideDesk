@@ -27,7 +27,7 @@ import kotlin.math.hypot
 class InputService : AccessibilityService() {
     companion object {
         @Volatile var running: InputService? = null; private set
-        // The chat apps whose Send the computer's Enter presses (shared/phonechat.js), and their buttons' ids.
+        // The chat apps whose Send the computer's Enter presses (TwinDesk/ui/shared/phonechat.js), and their buttons' ids.
         private val SEND_IDS = mapOf(
             "com.whatsapp" to listOf("send"), "com.whatsapp.w4b" to listOf("send"),
             "com.instagram.android" to listOf("row_thread_composer_button_send", "row_thread_composer_send_button_container", "button_send"),
@@ -53,7 +53,7 @@ class InputService : AccessibilityService() {
     }
 
     // The app in front, for the computer: Enter in a chat app there sends the message (phone.send,
-    // shared/phonechat.js). Said again after each connect (resend).
+    // TwinDesk/ui/shared/phonechat.js). Said again after each connect (resend).
     @Volatile var activePackage: String = ""; private set
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

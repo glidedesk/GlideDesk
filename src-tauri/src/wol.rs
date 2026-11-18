@@ -1,7 +1,6 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // Wake-on-LAN (WoL) Magic Packet Generator and Peer Awakening Service
 
-use std::net::UdpSocket;
 use tauri::{AppHandle, State};
 
 use crate::commands::push_state;
@@ -45,7 +44,9 @@ pub fn build_magic_packet(mac_str: &str) -> Result<[u8; 102], String> {
 /// Send Wake-on-LAN magic packet to broadcast address and optional peer IP on ports 9 and 7.
 pub fn send_wol_magic_packet(mac_str: &str, target_ip: Option<&str>) -> Result<(), String> {
     let packet = build_magic_packet(mac_str)?;
-    let socket = UdpSocket::bind("0.0.0.0:0")
+    // The same ephemeral socket the network layer uses to probe this machine's own addresses:
+    // one bind address for the app, not one per feature.
+    let socket = crate::network::ephemeral_udp_socket()
         .map_err(|e| format!("Failed to bind UDP socket for WoL: {}", e))?;
     socket
         .set_broadcast(true)

@@ -101,10 +101,6 @@ impl ActivePhoneSession {
                 match parse_stream_header(&header_buf) {
                     StreamHeader::Resolution { width, height } => {
                         log::info!("[Scrcpy] Device stream resolution: {}x{}", width, height);
-                        let _ = app.emit("phone-screen-resolution", serde_json::json!({
-                            "width": width,
-                            "height": height,
-                        }));
                     }
                     StreamHeader::Frame { pts, size } => {
                         if size > 0 && size < 10_000_000 {

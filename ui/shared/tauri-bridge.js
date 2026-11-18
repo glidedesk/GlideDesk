@@ -1,8 +1,13 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
-// Tauri v2 Polyfill Bridge:
-// When running inside Tauri v2, maps the Electron preload window.macshare IPC interface
-// 1:1 to Tauri's native core.invoke() and event.listen() systems.
-// When running in standard Electron, does nothing and leaves window.macshare intact.
+// The webview's only door to the backend.
+//
+// `window.glidedesk` is the one object a page may call: every method is one Tauri command, and its
+// name is the command's camelCase form. It used to be called `window.macshare` — the old product's
+// name, still visible in `macshare-sas-v1` and the camera extension's bundle id, both of which stay
+// on purpose because other devices and an installed system extension depend on them.
+//
+// Nothing happens outside Tauri: a page opened in a plain browser gets no `window.glidedesk` rather
+// than a half-working one.
 (function () {
   'use strict';
 
@@ -64,11 +69,6 @@
     onState: (fn) => {
       if (event && event.listen) {
         event.listen('state-change', (e) => fn(e.payload));
-      }
-    },
-    onShowUpdate: (fn) => {
-      if (event && event.listen) {
-        event.listen('show-update', () => fn());
       }
     },
     onGo: (fn) => {
@@ -181,7 +181,7 @@
     setSharing: (on, by) => invoke('set_sharing', { on: !!on, by: by ? String(by) : null }),
     setSharingOpts: (opts) => invoke('set_sharing_opts', { opts: opts || {} }),
     setStreamInput: (on) => invoke('set_stream_input', { on: !!on }),
-    selectDisplay: (displayId) => invoke('select_display', { display_id: displayId != null ? String(displayId) : null }),
+    selectDisplay: (displayId) => invoke('select_display', { displayId: displayId != null ? String(displayId) : null }),
     setDisplayMode: (mode) => invoke('set_display_mode', { mode: String(mode || '') }),
     setVirtual: (partial) => invoke('set_virtual', { partial: partial || {} }),
     setStreamMaxHeight: (h) => invoke('set_stream_max_height', { h: Number(h || 0) }),
@@ -198,8 +198,8 @@
     allowFullDisk: () => invoke('allow_full_disk'),
     openSettings: (kind) => invoke('open_settings', { kind: kind ? String(kind) : null }),
     relaunch: () => invoke('relaunch'),
-    cancelTransferTask: (batchId) => invoke('cancel_transfer_task', { batch_id: String(batchId || '') }),
-    getTransferStatus: (batchId) => invoke('get_transfer_status', { batch_id: String(batchId || '') }),
+    cancelTransferTask: (batchId) => invoke('cancel_transfer_task', { batchId: String(batchId || '') }),
+    getTransferStatus: (batchId) => invoke('get_transfer_status', { batchId: String(batchId || '') }),
     getTransferRoute: (target) => invoke('get_transfer_route', { target: target ? String(target) : null }),
     setChats: (on) => invoke('set_chats', { on: !!on }),
     notifReply: (r) => {
@@ -213,7 +213,6 @@
       return invoke('notif_reply', { chat: null, id: null, text: '' });
     },
     setRezume: (m) => invoke('set_rezume', { partial: m || {} }),
-    setReZume: (m) => invoke('set_rezume', { partial: m || {} }),
     rezumeDo: (m) => {
       const action = typeof m === 'object' && m ? (m.a || m.action || '') : String(m || '');
       const id = typeof m === 'object' && m ? (m.id || null) : null;
@@ -263,15 +262,15 @@
     respondPair: (allowed) => invoke('pair_respond', { allowed }),
     connectGuest: (id) => invoke('pair', { host: id }),
     forgetGuest: (id) => invoke('forget', { id }),
-    forgetDevice: (deviceId) => invoke('forget_device', { device_id: deviceId }),
+    forgetDevice: (deviceId) => invoke('forget_device', { deviceId: deviceId }),
     disconnect: () => invoke('disconnect'),
     // Close one device's session and leave the others: the Multi-device page's per-row action.
-    disconnectDevice: (deviceId) => invoke('disconnect_device', { device_id: String(deviceId) }),
+    disconnectDevice: (deviceId) => invoke('disconnect_device', { deviceId: String(deviceId) }),
     // Put a device on a side of this screen, or clear the side with null. Resolves to the new edges;
     // rejects with the sentence to show when the side already leads to another device.
     assignEdge: (side, deviceId) => invoke('assign_edge', {
       side: String(side),
-      device_id: deviceId == null ? null : String(deviceId),
+      deviceId: deviceId == null ? null : String(deviceId),
     }),
     connectAgain: () => invoke('connect_again'),
     connectAddress: (addr) => invoke('connect_address', { addr }),
@@ -312,6 +311,8 @@
 
     camera: (arg) => invoke('camera', { arg: typeof arg === 'object' && arg !== null ? arg : { on: !!arg } }),
     cancelDrop: () => invoke('cancel_drop'),
+    // Stop a phone transfer shown on Phone files (Save or Upload): its batch id.
+    cancelPhoneTransfer: (batch) => invoke('cancel_phone_transfer', { batch: String(batch || '') }),
     checkFirewall: () => invoke('check_firewall'),
     chooseReceivedFolder: () => invoke('choose_received_folder'),
     chooseShareFolder: () => invoke('choose_share_folder'),
@@ -322,7 +323,7 @@
     muteNotifApp: (arg) => {
       const app = typeof arg === 'object' && arg ? (arg.app || arg.appName || '') : String(arg || '');
       const muted = typeof arg === 'object' && arg && typeof arg.muted === 'boolean' ? arg.muted : null;
-      return invoke('mute_notif_app', { app: app, app_name: app, muted: muted });
+      return invoke('mute_notif_app', { app: app, appName: app, muted: muted });
     },
     openBluetoothSettings: () => invoke('open_bluetooth_settings'),
     openMacDrive: () => invoke('open_mac_drive'),
@@ -336,9 +337,9 @@
     },
     openReceivedFolder: () => invoke('open_received_folder'),
     openTerminal: () => invoke('open_terminal'),
-    phoneAppMenu: () => invoke('phone_app_menu'),
+    phoneAppMenu: (app) => invoke('phone_app_menu', { id: app && app.id != null ? String(app.id) : null, name: app && app.name != null ? String(app.name) : null }),
     phoneBtPick: () => invoke('phone_bt_pick'),
-    phoneCloseView: () => invoke('phone_close_view'),
+    phoneCloseView: (id) => invoke('phone_close_view', { id: id == null ? null : String(id) }),
     phoneInstallFull: () => invoke('phone_install_full'),
     phoneListCameras: () => invoke('phone_list_cameras'),
     phoneMedia: (action) => {
@@ -348,6 +349,7 @@
       return invoke('phone_media', { action: o });
     },
     phoneMount: () => invoke('phone_mount'),
+    phoneReveal: () => invoke('phone_reveal_mount'),
     phoneOpenApp: (arg) => {
       const pkg = typeof arg === 'object' && arg ? (arg.id || arg.name || '') : String(arg || '');
       return invoke('phone_open_app', { pkg });
@@ -374,7 +376,7 @@
     pathsOf: (files) => [...files].map((f) => f.path || f.name).filter(Boolean),
   };
 
-  window.macshare = api;
+  window.glidedesk = api;
 
   window.cam = {
     on: (fn) => {

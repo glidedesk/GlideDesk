@@ -1032,7 +1032,7 @@ private fun CursorPage(core: Core, v: Int) {
     )
     // Being driven right now: the way back. The handover ends on the computer's own edge too, but
     // the person holding this phone must not have to reach for the other device to get it back
-    // (specs/001-multi-device-mesh, FR-015).
+    // (../specs/001-multi-device-mesh, FR-015).
     if (core.kvm.driven) {
         MacCard("$name is using this device") {
             MacRow("Pointer here", "Move the pointer back past the edge on $name, or take control back here.", first = true)

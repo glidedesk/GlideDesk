@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests {
     use crate::camera::process_vcam_frame;
-    use crate::parity::{generate_launchagent_plist, is_startup_enabled, parse_wifi_toggle, scan_installed_apps, toggle_app_mute};
+    use crate::parity::{firewall_verdict, generate_launchagent_plist, is_startup_enabled, parse_wifi_toggle, scan_installed_apps, toggle_app_mute};
     use crate::phone::adb::{resolve_resource_path, AdbClient};
     use crate::phone::scrcpy::{self, ControlMessage, StreamHeader};
 
@@ -182,6 +182,32 @@ Timestamp     A/R    Flags  if Domain               Service Type             Ins
         let cb_len = u32::from_be_bytes(cb_msg[10..14].try_into().unwrap()) as usize;
         assert_eq!(cb_len, cb_text.len());
         assert_eq!(&cb_msg[14..14 + cb_len], cb_text.as_bytes());
+    }
+
+    #[test]
+    fn the_firewall_check_does_not_call_an_unreachable_machine_ok() {
+        // §1.3: a firewall that is on with no rule for GlideDesk means nobody can reach this
+        // computer, so the page must not say everything is fine.
+        let (ok, msg) = firewall_verdict(true, true, false);
+        assert!(!ok, "firewall on and no rule is not ok: {msg}");
+        assert!(msg.contains("no rule"), "the message says what to do, got {msg:?}");
+
+        // Could not even list the rules: "on" alone is not proof it works.
+        let (ok, _) = firewall_verdict(true, false, false);
+        assert!(!ok, "an uninspected, enabled firewall must not read as allowed");
+
+        // A rule is there.
+        let (ok, msg) = firewall_verdict(true, true, true);
+        assert!(ok);
+        assert!(msg.contains("allowed"), "got {msg:?}");
+
+        // Firewall off is not a problem to fix.
+        let (ok, msg) = firewall_verdict(false, true, false);
+        assert!(ok);
+        assert!(msg.contains("off"), "got {msg:?}");
+
+        // An old bug shape: "on" reported as ok with no rule. Guard against the regression directly.
+        assert_ne!(firewall_verdict(true, true, false), firewall_verdict(true, true, true));
     }
 
     #[test]

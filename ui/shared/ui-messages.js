@@ -236,7 +236,7 @@ UI.tab({
       layout.hidden = !ready;
       if (!ready) { loaded = false; return; }
       if (!loaded) load();
-      const canSend = !(s.hub.perm.messages.missing || []).includes('send');
+      const canSend = !(((s.hub.perm && s.hub.perm.messages) || {}).missing || []).includes('send');
       send.disabled = !canSend;
       box.disabled = !canSend;
       box.placeholder = canSend ? 'Text message' : 'Allow sending on the phone to answer here';

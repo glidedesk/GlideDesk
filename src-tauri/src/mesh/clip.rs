@@ -1,8 +1,8 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! The pooled clipboard: the latest copy wins, on every device, whichever device made it.
 //!
-//! Reference: `shared/clipsync.js` (`Clock`, `compare`, `Latest`). Scenarios:
-//! `shared/test/clipsync.js`, `shared/test/clipimage.js`.
+//! Reference: `TwinDesk/ui/shared/clipsync.js` (`Clock`, `compare`, `Latest`). Scenarios:
+//! `TwinDesk/ui/shared/test/clipsync.js`, `TwinDesk/ui/shared/test/clipimage.js`.
 //!
 //! Every copy gets a time `{ts, o}`: `ts` from a hybrid logical clock (milliseconds that never go
 //! backwards and always move past any time seen from another device), `o` the device that copied.

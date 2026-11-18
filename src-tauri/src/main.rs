@@ -28,6 +28,7 @@ mod tray;
 mod phone;
 mod camera;
 mod parity;
+mod protocol;
 mod streaming;
 mod sharefolder;
 mod terminal;
@@ -119,6 +120,40 @@ fn main() {
 
             // 4. Register NetworkManager in Tauri state
             app.manage(network.clone());
+
+            // 4a. The phone's two file pipelines (`../specs/003-mount-without-adb`): files the
+            // phone sends land in the Files page's folder, and Phone files' Upload sends this
+            // computer's — both over the paired session, so neither needs ADB. Managed here so a
+            // packet that arrives early is answered instead of falling into `_ =>` (**T089**).
+            {
+                let wire: std::sync::Arc<dyn phone::wire::PhoneWire> =
+                    std::sync::Arc::new(network.clone());
+                let redraw = |app: tauri::AppHandle, state: state::AppState| {
+                    let f: phone::wire::Changed = std::sync::Arc::new(move || {
+                        crate::commands::push_state(&app, &state);
+                    });
+                    f
+                };
+                let filein = std::sync::Arc::new(phone::filein::FileIn::new(
+                    wire.clone(),
+                    redraw(handle.clone(), state.clone()),
+                ));
+                let fileout = phone::fileout::FileOut::new(
+                    wire,
+                    redraw(handle.clone(), state.clone()),
+                );
+                app.manage(filein.clone());
+                app.manage(fileout);
+                phone::start_files(filein, state.clone());
+                // The mount's Rust waiters (a folder listing, a batch's end) correlate hub
+                // answers here, because a WebDAV request cannot read the webview's events
+                // (`phone/broker.rs`).
+                app.manage(std::sync::Arc::new(phone::broker::HubBroker::new()));
+                // The mounted drive's living pieces: the WebDAV server, and where the system put
+                // it. `phone_mount` fills this in and `phone_unmount` empties it
+                // (`../specs/003-mount-without-adb/plan.md` § Mount lifecycle).
+                app.manage(std::sync::Arc::new(phone::PhoneDrive::new()));
+            }
 
             // 4a. Mirror this computer's notifications on the paired one.
             notifications::start(handle.clone(), state.clone(), network.clone());
@@ -253,6 +288,8 @@ fn main() {
             phone::adb_qr,
             phone::phone_mount,
             phone::phone_unmount,
+            phone::phone_reveal_mount,
+            phone::cancel_phone_transfer,
             phone::phone_list_cameras,
             camera::camera,
             camera::phone_camera,
@@ -345,6 +382,16 @@ fn main() {
                 }
             }
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                // A mounted volume outlives the server that answers it, and every window that
+                // points at it then hangs until the system gives up: let go of the file manager
+                // before the process is gone. Synchronous, because there is no runtime left to
+                // await in here (`phone/mounter.rs`).
+                if let Some(drive) = app_handle.try_state::<std::sync::Arc<crate::phone::PhoneDrive>>() {
+                    let at = drive.mounted_now();
+                    if !at.is_empty() {
+                        crate::phone::mounter::unmount_sync(&at);
+                    }
+                }
                 // Nothing should keep offering a network after the app that
                 // offered it is gone.
                 crate::transport::bt::stop();

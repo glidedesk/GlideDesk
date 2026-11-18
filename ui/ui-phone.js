@@ -191,7 +191,7 @@ UI.tab({
         }));
       }
 
-      const wins = br.windows || [];
+      const wins = ph.windows || [];
       winCard.hidden = !wins.length;
       const wk = JSON.stringify(wins);
       if (wk !== winKey) {

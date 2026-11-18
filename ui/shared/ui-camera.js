@@ -5,7 +5,8 @@
 // the phone's own Camera page starts it too); the other computer's, which it shares only with
 // "Let … see this camera" on there (camshare.js). Its picture shows on the page (turned with
 // Rotate), in a window with Window (or a click on the picture), and with Virtual camera on, in a
-// camera every app here can pick ("GlideDesk camera", shared/vcam.js), installed the first time
+// camera every app here can pick ("GlideDesk camera", `src-tauri/src/camera/`; the reference
+// implementation was `TwinDesk/ui/shared/vcam.js`), installed the first time
 // it's turned on. This computer's own camera goes to the other one the same way.
 'use strict';
 
@@ -13,7 +14,7 @@
   let cur = null; // the last state, for the switch at the top
   let facing = 'back'; // a phone's camera to start with
 
-  const phoneCam = (s) => ((s.phone && s.phone.bridge && s.phone.bridge.windows) || []).find((w) => w.kind === 'camera') || null;
+  const phoneCam = (s) => ((s.phone && s.phone.windows) || []).find((w) => w.kind === 'camera') || null;
   const running = (s) => (UI.isPhone(s) ? !!phoneCam(s) : !!(s.camera && s.camera.viewing));
 
   // Why it can't start now ('' when it can).
@@ -31,6 +32,9 @@
     return '';
   }
 
+  // `show` asks for the picture in a window of its own. Only `main` and `projection` are declared
+  // windows in tauri.conf.json and no Rust code opens a camera window, so none opens in this build:
+  // the flag is still passed through for when one exists, and the tab is the picture's only home.
   function start(on, show = false) {
     const s = cur;
     if (!s) return;

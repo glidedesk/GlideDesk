@@ -4,7 +4,7 @@
 // it, so the phone's copies go over while GlideDesk is open, from the share sheet and the Quick
 // Settings tile; with wireless debugging on, the Mac also follows the phone's clipboard itself
 // (scrcpy, text only).
-// Pictures (clip.image + clip.image.part, shared/clipimage.js): a PNG of up to 10 MB in pieces,
+// Pictures (clip.image + clip.image.part, TwinDesk/ui/shared/clipimage.js): a PNG of up to 10 MB in pieces,
 // only while "Pictures" is on on both sides (clip.policy images), never through Bluetooth. Ours
 // land on the clipboard from a file in our cache; this device's screenshots go the same way
 // (Screenshots.kt).

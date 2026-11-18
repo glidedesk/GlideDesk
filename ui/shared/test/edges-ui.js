@@ -13,7 +13,7 @@ function ok(name, fn) {
   console.log('  ✔ ' + name);
 }
 
-// The same rules as shared/kvm-edges.js and src-tauri/src/mesh/edges.rs.
+// The same rules as TwinDesk/ui/shared/kvm-edges.js and src-tauri/src/mesh/edges.rs.
 ok('a missing or broken edge map reads as no sides', () => {
   const none = { left: null, right: null, top: null, bottom: null };
   assert.deepStrictEqual(E.normalize(undefined), none);

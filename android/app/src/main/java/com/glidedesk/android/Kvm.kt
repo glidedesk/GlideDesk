@@ -5,7 +5,7 @@
 // Keyboard pages are pair.sync switches and values (PairSync).
 //
 // On a desk with several computers, a handover arrives as kvm.take with a route number
-// (specs/001-multi-device-mesh). The phone is a leaf: it answers accept or refuse, and it can take
+// (../specs/001-multi-device-mesh). The phone is a leaf: it answers accept or refuse, and it can take
 // control back, but it never hands the pointer on to a third device (MeshLeaf.kt).
 package com.glidedesk.android
 

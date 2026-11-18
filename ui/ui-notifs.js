@@ -27,7 +27,7 @@ UI.tab({
     const recvRow = pair.a.main, sendRow = pair.b.main;
     const histList = el('div');
     const clearBtn = UI.button('Clear', () => api.clearNotifHistory(), 'small');
-    const histCard = UI.card('Recent Notifications', [histList], clearBtn);
+    const histCard = UI.card('Recent Notifications', [histList], { actions: [clearBtn] });
     const apps = el('div');
 
     body.append(note, pair.el, histCard, UI.card('Apps', [apps]));

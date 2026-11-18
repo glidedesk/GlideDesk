@@ -47,7 +47,6 @@ impl CameraManager {
                 Err(e) => {
                     let err_msg = format!("Failed to initialize camera: {}. Camera access denied or no camera device found.", e);
                     log::error!("[Camera] {}", err_msg);
-                    let _ = app.emit("cam-error", serde_json::json!({ "error": err_msg }));
                     previewing.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -56,7 +55,6 @@ impl CameraManager {
             if let Err(e) = camera.open_stream() {
                 let err_msg = format!("Failed to open camera stream: {}", e);
                 log::error!("[Camera] {}", err_msg);
-                let _ = app.emit("cam-error", serde_json::json!({ "error": err_msg }));
                 previewing.store(false, Ordering::SeqCst);
                 return;
             }
@@ -83,7 +81,6 @@ impl CameraManager {
                     Err(e) => {
                         let err_msg = format!("Camera frame acquisition error: {}", e);
                         log::error!("[Camera] {}", err_msg);
-                        let _ = app.emit("cam-error", serde_json::json!({ "error": err_msg }));
                         previewing.store(false, Ordering::SeqCst);
                         break;
                     }
@@ -134,6 +131,10 @@ pub fn camera(
             "virtual" => {
                 s.vcam.checked = true;
                 s.vcam.on = on;
+                // Live only when the driver is really there. Flipping the switch used to set
+                // `installed` itself, so the app reported a working virtual camera while no
+                // driver existed and every frame went nowhere. Installing is a separate,
+                // fallible step (install_vdd), and its result is what sets `installed`.
                 s.vcam.ready = on && s.vcam.installed;
                 s.vcam.live = on && s.vcam.installed;
                 s.vcam.busy = String::new();
@@ -142,11 +143,7 @@ pub fn camera(
                 } else if s.vcam.installed {
                     String::new()
                 } else {
-                    // The driver installs the first time it is turned on.
-                    s.vcam.installed = true;
-                    s.vcam.ready = true;
-                    s.vcam.live = true;
-                    String::new()
+                    "Install the virtual camera before other apps can use it.".to_string()
                 };
             }
             "share" => {
@@ -240,14 +237,23 @@ pub async fn phone_camera(
             }
         }
 
+        // No phone-camera stream exists in this build. The old code started the LOCAL webcam
+        // preview here, so asking to see the phone showed this computer's camera instead —
+        // and with `camera.share` on it could broadcast it. Report the gap rather than
+        // silently opening the wrong device.
         {
             let mut s = state.inner.write();
-            s.camera.viewing = true;
-            s.camera.on = true;
+            s.camera.viewing = false;
+            s.camera.on = false;
+            s.camera.view_error =
+                "Viewing the phone's camera is not available in this build".to_string();
         }
         push_state(&app, &state);
-
-        cam_mgr.start_preview_stream(app.clone());
+        return Err(
+            "Viewing the phone's camera is not available in this build: the phone does not \
+             stream frames to this app yet."
+                .to_string(),
+        );
     } else {
         {
             let mut s = state.inner.write();
@@ -260,8 +266,28 @@ pub async fn phone_camera(
     Ok(())
 }
 
+/// Install the virtual camera, then record whether it is now present.
+///
+/// The state flag `vcam.installed` is set here and nowhere else, so it always describes a
+/// checked reality rather than an intention.
 #[tauri::command]
-pub fn install_vdd() -> Result<(), String> {
+pub fn install_vdd(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    let result = install_vdd_impl();
+    if result.is_ok() {
+        {
+            let mut s = state.inner.write();
+            s.vcam.installed = true;
+            s.vcam.ready = s.vcam.on;
+            s.vcam.live = s.vcam.on;
+            s.vcam.busy = String::new();
+            s.vcam.message = String::new();
+        }
+        push_state(&app, &state);
+    }
+    result
+}
+
+fn install_vdd_impl() -> Result<(), String> {
     log::info!("[VirtualDisplay] Checking and installing virtual display / virtual camera driver");
     #[cfg(target_os = "macos")]
     {
@@ -366,7 +392,7 @@ pub fn remove_vdd(cam_mgr: State<'_, CameraManager>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn cam_send(msg: serde_json::Value, app: AppHandle) -> Result<(), String> {
-    let _ = app.emit("cam-msg", &msg);
+    let _ = app.emit("cam-in", &msg);
     Ok(())
 }
 
@@ -400,6 +426,6 @@ pub fn vcam_frame(
     app: AppHandle,
 ) -> Result<(), String> {
     process_vcam_frame(&frame, cam_mgr.vcam_active.load(Ordering::SeqCst))?;
-    let _ = app.emit("vcam-frame-sink", &frame);
+    let _ = app.emit("vcam-set", &frame);
     Ok(())
 }

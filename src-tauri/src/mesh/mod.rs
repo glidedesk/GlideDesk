@@ -1,7 +1,7 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 //! Multi-device mesh: several devices on one desk, one pointer, one keyboard, one clipboard.
 //!
-//! The design is in `docs/mesh.md`; `src-tauri/src/mesh/README.md` maps every module here to the
+//! The design is in `../docs/mesh.md`; `src-tauri/src/mesh/README.md` maps every module here to the
 //! JavaScript reference it was ported from. Read that before changing anything.
 //!
 //! The mesh is always loaded and **dormant** while fewer than two devices are connected: with one
@@ -27,7 +27,7 @@ pub use edges::Edges;
 pub use session::{MeshSession, MeshState, Role, TakeDecision};
 
 /// Most devices that can be connected at once, this one included in the count of the others.
-/// The reference promises ten (`protocol.js`: `MAX_DEVICES`), and `docs/mesh.md` documents it.
+/// The reference promises ten (`protocol.js`: `MAX_DEVICES`), and `../docs/mesh.md` documents it.
 pub const MAX_DEVICES: usize = 10;
 
 /// How many `(origin, seq)` pairs each pool remembers, per origin, for dedupe.
@@ -157,6 +157,10 @@ pub fn refusal_text(why: &str, name: &str) -> String {
         "not_ready" => format!("{} is not ready for the pointer yet.", name),
         "too_large" => "That copy is larger than the clipboard limit.".to_string(),
         "concealed" => "That copy is concealed, so it was not shared.".to_string(),
+        "auth" => format!(
+            "{} did not accept the pairing. Pair the two computers again.",
+            name
+        ),
         _ => format!("{} did not answer.", name),
     }
 }

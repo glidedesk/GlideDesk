@@ -10,45 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 #[allow(unused_imports)]
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MouseButton {
     Left,
     Right,
     Middle,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum KvmEvent {
-    MouseMove { dx: i32, dy: i32 },
-    MouseDown(MouseButton),
-    MouseUp(MouseButton),
-    MouseWheel { delta_x: i32, delta_y: i32 },
-    KeyDown { vk: u32 },
-    KeyUp { vk: u32 },
-}
-
-/// Bounded queue for KVM events with motion coalescing.
-#[allow(dead_code)]
-pub struct KvmQueue {
-    sender: mpsc::Sender<KvmEvent>,
-}
-
-#[allow(dead_code)]
-impl KvmQueue {
-    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<KvmEvent>) {
-        let (tx, rx) = mpsc::channel(capacity);
-        (Self { sender: tx }, rx)
-    }
-
-    pub async fn push(&self, event: KvmEvent) -> Result<(), String> {
-        self.sender
-            .send(event)
-            .await
-            .map_err(|e| format!("KVM queue closed: {}", e))
-    }
 }
 
 /// How long the pointer has to stay pressed against the edge before control moves.
@@ -161,6 +128,44 @@ pub fn rearm_edge_dwell() {
     EDGE_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The state half of [`release_to_home`], with no app handle and no key injection, so the
+/// sequence itself can be asserted in a unit test.
+///
+/// Reads the route before the role is cleared, ends the role and the mesh handover, and re-arms
+/// the seam. Returns the `kvm.home` packet naming the route.
+pub(crate) fn release_to_home_state(state: &AppState) -> WireMessage {
+    let route = state.mesh_end_route();
+    state.set_where_input("home");
+    state.mesh_local_takeover();
+    clear_driving_side();
+    reset_pending_motion();
+    crate::fileclip::reset();
+    reset_edge_dwell();
+    WireMessage {
+        t: "kvm.home".to_string(),
+        route: Some(route),
+        v: Some(1),
+        ..Default::default()
+    }
+}
+
+/// Put the pointer and keyboard back on this computer, however the person asked for it.
+///
+/// The release hotkey does the same thing on every platform, and so does the mouse take-back,
+/// so the sequence lives here once: read the handover route *before* the role is cleared (the
+/// device that was driving compares against it), end the role, give up the mesh handover,
+/// release any key the far side may still be holding, and re-arm the seam so the pointer
+/// standing on it does not push straight back. Returns the `kvm.home` packet to send; the
+/// caller recenters the cursor, which is the one part that differs per platform (and on macOS
+/// must also move `LAST_PT`).
+pub(crate) fn release_to_home(state: &AppState, app: &AppHandle) -> WireMessage {
+    NativeInputInjector::release_all_keys();
+    let msg = release_to_home_state(state);
+    let new_snap = state.snapshot();
+    let _ = app.emit("state-change", &new_snap);
+    msg
+}
+
 /// True once the pointer has *stayed* on the edge long enough to mean it.
 ///
 /// The first event that reaches the edge only starts the clock; the pointer has to
@@ -190,10 +195,47 @@ pub fn edge_push_ready(
         rearm_edge_dwell();
         return false;
     }
+    edge_dwell_inner(edge_code(side), now_ms, dwell_ms, true)
+}
+
+/// The polling form of `edge_push_ready`, for a capture loop that sees the pointer even when the
+/// hand has stopped (the X11 loop on Linux).
+///
+/// It measures the *same* hold with the same clock and the same arming rule; only what counts as
+/// the push differs. An event-driven capture treats the arrival of another pointer event as the
+/// push; a polling loop has no events to count, so a hold starts only while the pointer is still
+/// moving into the edge (`push_recent`) — otherwise a pointer merely parked against the seam
+/// would hand the session over once the dwell was up. The loop used to keep a clock of its own in
+/// a local variable while also calling `reset_edge_dwell()`, so the shared clock was written
+/// there and never read: two homes for one fact, and half the resets did nothing.
+#[cfg(any(test, target_os = "linux"))]
+pub fn edge_poll_ready(
+    side: Option<&str>,
+    now_ms: u64,
+    dwell_ms: u64,
+    push_recent: bool,
+) -> bool {
+    match side {
+        None => {
+            rearm_edge_dwell();
+            false
+        }
+        Some(side) => edge_dwell_inner(edge_code(side), now_ms, dwell_ms, push_recent),
+    }
+}
+
+/// The clock both forms share: one edge, one start, one hold length.
+fn edge_dwell_inner(code: u8, now_ms: u64, dwell_ms: u64, push_recent: bool) -> bool {
+    if !push_recent {
+        // The hand stopped before the hold was up: this was not a push, and the next one starts
+        // the clock again. (Always true for an event-driven capture, where the event *is* the
+        // push.)
+        EDGE_TOUCHED_AT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     if !EDGE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    let code = edge_code(side);
     let started = EDGE_TOUCHED_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
     let started_side = EDGE_TOUCHED_SIDE.load(std::sync::atomic::Ordering::Relaxed);
     if started == 0 || started_side != code {
@@ -470,6 +512,32 @@ pub fn edge_entry_fraction() -> f64 {
     }
 }
 
+/// Assemble a point from positions along the two axes, snapped to `side` `inset` pixels in.
+///
+/// The one place the four sides become coordinates: `along_x`/`along_y` are already where the
+/// point sits on each axis, and the side decides which of them is free and which is pinned to its
+/// seam. Both the entry placement and the return point go through here, so the two computers
+/// cannot disagree about which edge a fraction means.
+pub fn edge_point(
+    side: &str,
+    along_x: f64,
+    along_y: f64,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    inset: i32,
+) -> Option<(f64, f64)> {
+    let ix = inset.max(0);
+    Some(match side {
+        "left" => (vx as f64 + ix as f64, along_y),
+        "right" => ((vx + vw - 1 - ix) as f64, along_y),
+        "top" => (along_x, vy as f64 + ix as f64),
+        "bottom" => (along_x, (vy + vh - 1 - ix) as f64),
+        _ => return None,
+    })
+}
+
 /// Where to put this computer's pointer when control comes back.
 ///
 /// The pointer waits in the middle of the screen while it drives the other one, so
@@ -498,13 +566,8 @@ pub fn seam_return_point(
     let along_y = vy as f64 + frac * (vh - 1).max(1) as f64 + travel_y;
     let along_x = vx as f64 + frac * (vw - 1).max(1) as f64 + travel_x;
     let ix = inset.max(0);
-    let (x, y) = match side {
-        "left" => (vx as f64 + ix as f64, along_y),
-        "right" => ((vx + vw - 1 - ix) as f64, along_y),
-        "top" => (along_x, vy as f64 + ix as f64),
-        "bottom" => (along_x, (vy + vh - 1 - ix) as f64),
-        _ => (along_x, along_y),
-    };
+    let (x, y) = edge_point(side, along_x, along_y, vx, vy, vw, vh, ix)
+        .unwrap_or((along_x, along_y));
     clamp_inside_desktop(x, y, vx, vy, vw.max(1), vh.max(1), ix)
 }
 
@@ -578,34 +641,6 @@ pub fn relative_move_base(
         Some(target) if last_target_age_ms <= trust_window_ms => target,
         _ => os_pos,
     }
-}
-
-/// Whether a pointer held on the edge has been held long enough to mean it.
-///
-/// A polling capture loop sees the pointer even when the hand has stopped, so unlike
-/// the event-driven platforms it cannot use "another event arrived" as the sign of a
-/// push: a pointer merely parked against the edge would hand the session over after
-/// the hold. A hold only starts while the pointer is still moving into the edge
-/// (`push_recent`), and once started it survives the hand stopping, which is what a
-/// push into an edge looks like.
-#[cfg(any(test, target_os = "linux"))]
-pub fn edge_hold_ready(
-    touching: bool,
-    push_recent: bool,
-    now_ms: u64,
-    held_since: &mut Option<u64>,
-    dwell_ms: u64,
-) -> bool {
-    if !touching || !push_recent {
-        *held_since = None;
-        return false;
-    }
-    let started = *held_since.get_or_insert(now_ms);
-    if now_ms.saturating_sub(started) < dwell_ms.max(1) {
-        return false;
-    }
-    *held_since = None;
-    true
 }
 
 /// This computer's whole desktop, across every monitor, in the units its own
@@ -758,7 +793,16 @@ fn request_pointer(
     );
     // A device that accepts nothing — asleep, gone, or busy on its own desk — must not leave this
     // pointer on a screen that does not move. The answer normally arrives long before this fires.
-    arm_take_timeout(state, app);
+    //
+    // Only a device that speaks the mesh can answer at all: an older app has no `kvm.accept`, it
+    // takes the pointer and says nothing. Waiting for that answer pulled the pointer home a second
+    // after every crossing on a two-computer desk (`T079`), so the take stands as soon as it is
+    // sent — exactly what this app did before the mesh existed.
+    if state.peer_speaks_mesh(target) {
+        arm_take_timeout(state, app);
+    } else {
+        state.confirm_mesh_take(target, route);
+    }
     Some(route)
 }
 
@@ -847,6 +891,9 @@ pub mod macos_ffi {
     pub const kCGEventSourceStateCombinedSessionState: u32 = 0;
 
     pub const kCGKeyboardEventKeycode: u32 = 9;
+    /// How far the device moved for this event, in points (see `driving_move_delta`).
+    pub const kCGMouseEventDeltaX: u32 = 4;
+    pub const kCGMouseEventDeltaY: u32 = 5;
     pub const kCGScrollWheelEventDeltaAxis1: u32 = 11;
     pub const kCGScrollWheelEventDeltaAxis2: u32 = 12;
     pub const kCGScrollWheelEventPointDeltaAxis1: u32 = 96;
@@ -939,6 +986,9 @@ pub mod macos_ffi {
             unicode_string: *mut u16,
         );
         pub fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
+        /// 1 reconnects the mouse to the cursor, 0 freezes the cursor and leaves the
+        /// device reporting movement on its own (`T083`).
+        pub fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> CGError;
 
         pub fn CGGetActiveDisplayList(
             max_displays: u32,
@@ -1084,6 +1134,29 @@ pub mod keycodes {
             }
         }
         None
+    }
+
+    /// Whether the physical map has a place for this keycode.
+    pub fn is_mapped(mac: u16) -> bool {
+        KEY_MAP.iter().any(|&(m, _)| m == mac)
+    }
+
+    /// The virtual-key to send for a key pressed here.
+    ///
+    /// A key the map knows travels as its place. One it does not know — a numeric keypad
+    /// key reports a code of its own, as do some ISO keys — used to travel as that raw
+    /// number, which on the other computer is a different key entirely: keypad minus (78)
+    /// arrived as `N` and keypad 2 (84) as `T`, so typing `-` put a letter in the text
+    /// (`T081`). When the key says which character it produced, that character picks the
+    /// key instead, and the letter can never appear in its place.
+    pub fn forwarded_vk(mac: u16, ch: Option<char>) -> u32 {
+        let mapped = macos_keycode_to_windows_vk(mac);
+        if is_mapped(mac) {
+            return mapped;
+        }
+        ch.and_then(crate::keylayout::vk_for_char)
+            .map(|v| v as u32)
+            .unwrap_or(mapped)
     }
 
     pub fn macos_keycode_to_windows_vk(mac: u16) -> u32 {
@@ -1270,13 +1343,44 @@ pub fn handle_injection_result(kind: InjectionErrorKind, result: Result<(), Stri
         Err(err) => {
             let action = limiter.record_failure(kind);
             if action == RateLimitAction::Log {
-                log::warn!("[KVM] Linux input injection error ({:?}): {}", kind, err);
+                // This function is shared by every target; the message used to always say
+                // "Linux" and name the X11 helper even when another backend reported the error.
+                log::warn!(
+                    "[KVM] {} input injection error ({:?}): {}",
+                    input_platform_name(),
+                    kind,
+                    err
+                );
                 update_kvm_runtime_state(
-                    "x11rb",
-                    &format!("Linux input injection error: {}", err),
+                    input_helper_name(),
+                    &format!("{} input injection error: {}", input_platform_name(), err),
                 );
             }
         }
+    }
+}
+
+/// What to call this platform in an input-injection message.
+fn input_platform_name() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "This platform"
+    }
+}
+
+/// The input helper this platform injects through, as the UI names it.
+fn input_helper_name() -> &'static str {
+    if cfg!(windows) {
+        "sendinput"
+    } else if cfg!(target_os = "macos") {
+        "cgevent"
+    } else {
+        "x11rb"
     }
 }
 
@@ -1384,6 +1488,17 @@ pub fn record_injection_timestamp() {
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub fn should_forward_captured_event(now_ms: u64, last_injection_ms: u64) -> bool {
     should_forward_captured_event_with_window(now_ms, last_injection_ms, SELF_ECHO_SUPPRESSION_WINDOW_MS)
+}
+
+/// Whether a key captured on this computer goes to the one being driven.
+///
+/// Keyboard sharing off means presses stay here — and so do releases, because the press they
+/// end stayed here too. Windows (`:4307`) and macOS (`:5159`, `:5242`) each had this rule
+/// inline; the Linux capture loop (`:5716`) had **no** keyboard gate at all, so typing still
+/// reached the other computer with keyboard sharing switched off. One function now answers
+/// all three, and `tests::captured_key_gate_is_the_same_on_every_platform` pins the table.
+pub fn captured_key_goes(is_down: bool, keyboard_shared: bool) -> bool {
+    keyboard_shared || !is_down
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
@@ -2051,7 +2166,10 @@ impl NativeInputInjector {
     pub fn recenter_local_cursor() {
         record_injection_timestamp();
         if let Some(backend) = get_custom_backend() {
-            let _ = backend.warp(960, 540);
+            // A custom backend may be a virtual display of its own size; ask it, and fall back to
+            // the desk's centre rather than a hardcoded 1920×1080 midpoint.
+            let (vx, vy, vw, vh) = hook_engine::get_virtual_desktop_bounds();
+            let _ = backend.warp(vx + vw / 2, vy + vh / 2);
             #[cfg(target_os = "macos")]
             hook_engine::set_cursor_hidden(false);
             return;
@@ -2261,48 +2379,44 @@ impl NativeInputInjector {
     /// to agree on where the pointer started, otherwise the pointer appears in the
     /// middle of the screen and going back needs an arbitrary amount of travel.
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn place_cursor_at_entry_edge(side: &str, frac: f64) {
-        let frac = frac.clamp(0.0, 1.0);
+    pub fn place_cursor_at_entry_edge(side: &str, frac: f64) -> Option<(i32, i32)> {
         let (vx, vy, vw, vh) = hook_engine::get_virtual_desktop_bounds();
         if vw <= 1 || vh <= 1 {
-            return;
+            return None;
         }
-        let along_y = vy + (frac * (vh - 1) as f64).round() as i32;
-        let along_x = vx + (frac * (vw - 1) as f64).round() as i32;
-        let (x, y) = match side {
-            "left" => (vx + SEAM_INSET, along_y),
-            "right" => (vx + vw - 1 - SEAM_INSET, along_y),
-            "top" => (along_x, vy + SEAM_INSET),
-            "bottom" => (along_x, vy + vh - 1 - SEAM_INSET),
-            _ => return,
-        };
+        let along_y = (vy + (frac.clamp(0.0, 1.0) * (vh - 1) as f64).round() as i32) as f64;
+        let along_x = (vx + (frac.clamp(0.0, 1.0) * (vw - 1) as f64).round() as i32) as f64;
+        let (x, y) = edge_point(side, along_x, along_y, vx, vy, vw, vh, SEAM_INSET)?;
+        let (x, y) = (x.round() as i32, y.round() as i32);
         #[cfg(windows)]
         Self::inject_cursor_absolute(x, y);
         #[cfg(target_os = "macos")]
         Self::warp_cursor(x, y);
+        Some((x, y))
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn place_cursor_at_entry_edge(side: &str, frac: f64) {
-        let frac = frac.clamp(0.0, 1.0);
+    pub fn place_cursor_at_entry_edge(side: &str, frac: f64) -> Option<(i32, i32)> {
         #[cfg(target_os = "linux")]
         let (vw, vh) = get_linux_backend()
             .ok()
             .and_then(|b| b.get_viewport_dimensions().ok())
-            .unwrap_or((1920, 1080));
+            .unwrap_or_else(|| {
+                // No backend to ask: derive the viewport the same way the rest of the loop
+                // does rather than pretending every screen is 1920×1080.
+                let (_, _, w, h) = hook_engine::get_virtual_desktop_bounds();
+                (w.max(1) as u32, h.max(1) as u32)
+            });
         #[cfg(not(target_os = "linux"))]
         let (vw, vh) = (1920u32, 1080u32);
         let (vw, vh) = (vw as i32, vh as i32);
-        let along_y = (frac * (vh - 1) as f64).round() as i32;
-        let along_x = (frac * (vw - 1) as f64).round() as i32;
-        let (x, y) = match side {
-            "left" => (SEAM_INSET, along_y),
-            "right" => (vw - 1 - SEAM_INSET, along_y),
-            "top" => (along_x, SEAM_INSET),
-            "bottom" => (along_x, vh - 1 - SEAM_INSET),
-            _ => return,
-        };
+        let f = frac.clamp(0.0, 1.0);
+        let along_y = (f * (vh - 1) as f64).round();
+        let along_x = (f * (vw - 1) as f64).round();
+        let (x, y) = edge_point(side, along_x, along_y, 0, 0, vw, vh, SEAM_INSET)?;
+        let (x, y) = (x.round() as i32, y.round() as i32);
         Self::warp_cursor(x, y);
+        Some((x, y))
     }
 
     /// Bring the pointer back onto a display after the other computer let go.
@@ -2331,7 +2445,7 @@ impl NativeInputInjector {
     }
 
     #[cfg(windows)]
-    fn cursor_position() -> Option<(f64, f64)> {
+    pub fn cursor_position() -> Option<(f64, f64)> {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
         unsafe {
@@ -2345,7 +2459,7 @@ impl NativeInputInjector {
     }
 
     #[cfg(target_os = "macos")]
-    fn cursor_position() -> Option<(f64, f64)> {
+    pub fn cursor_position() -> Option<(f64, f64)> {
         use macos_ffi::*;
         unsafe {
             let event = CGEventCreate(std::ptr::null_mut());
@@ -2359,7 +2473,7 @@ impl NativeInputInjector {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn cursor_position() -> Option<(f64, f64)> {
+    pub fn cursor_position() -> Option<(f64, f64)> {
         None
     }
 
@@ -2994,16 +3108,43 @@ pub fn set_shared_clipboard_image(png_bytes: &[u8]) -> bool {
 /// watcher see a fresh copy, which it would send straight back. These markers let it
 /// recognise its own echo and leave the item alone.
 static LAST_REMOTE_TEXT: Mutex<Option<String>> = Mutex::new(None);
-static LAST_REMOTE_IMAGE: Mutex<Option<usize>> = Mutex::new(None);
+static LAST_REMOTE_IMAGE: Mutex<Option<u64>> = Mutex::new(None);
+
+/// A cheap content fingerprint for a clipboard picture.
+///
+/// The echo marker and the change check used to compare byte *lengths*, so a picture edited
+/// in place at the same size was invisible, and two different pictures of equal size were
+/// treated as the same one.
+pub fn image_fingerprint(png: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    png.hash(&mut h);
+    h.finish()
+}
+
+/// Whether a copy made here crosses now or waits for the switch ("When you switch").
+///
+/// `instant` always sends. `switch` holds the item until the pointer lands on the other
+/// computer — that is the whole point of the choice, and the two gates that used to decide it
+/// disagreed with each other and with their own comment.
+fn clip_crosses_now(mode: &str, driving: bool) -> bool {
+    mode != "switch" || driving
+}
+
+/// The largest clipboard picture that crosses, in bytes.
+///
+/// Pictures have their own limit: "Largest item" on the Clipboard page is the text limit
+/// (16/64/256 KB), and applying it to a screenshot would mean nothing crosses at all.
+pub const CLIP_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// The other computer just put `text` on this clipboard; do not send it back.
 pub fn note_remote_clipboard_text(text: &str) {
     *LAST_REMOTE_TEXT.lock() = Some(text.to_string());
 }
 
-/// The other computer just put a `png_len`-byte picture on this clipboard.
-pub fn note_remote_clipboard_image(png_len: usize) {
-    *LAST_REMOTE_IMAGE.lock() = Some(png_len);
+/// The other computer just put this picture on this clipboard.
+pub fn note_remote_clipboard_image(png: &[u8]) {
+    *LAST_REMOTE_IMAGE.lock() = Some(image_fingerprint(png));
 }
 
 /// True once, when `text` is the item that just arrived from the other computer.
@@ -3017,10 +3158,10 @@ fn take_remote_text(text: &str) -> bool {
     }
 }
 
-/// True once, when `len` is the picture that just arrived from the other computer.
-fn take_remote_image(len: usize) -> bool {
+/// True once, when `fingerprint` is the picture that just arrived from the other computer.
+fn take_remote_image(fingerprint: u64) -> bool {
     let mut guard = LAST_REMOTE_IMAGE.lock();
-    if *guard == Some(len) {
+    if *guard == Some(fingerprint) {
         *guard = None;
         true
     } else {
@@ -3060,7 +3201,7 @@ pub struct ClipboardWatcher {
     state: AppState,
     app: tauri::AppHandle,
     last_text: Arc<Mutex<String>>,
-    last_image_len: Arc<Mutex<usize>>,
+    last_image: Arc<Mutex<u64>>,
     /// Something was copied while the pointer was still on this computer, and the
     /// "When you switch" timing is selected.
     pending_switch: Arc<Mutex<bool>>,
@@ -3076,7 +3217,7 @@ impl ClipboardWatcher {
             state,
             app,
             last_text: Arc::new(Mutex::new(seen)),
-            last_image_len: Arc::new(Mutex::new(0)),
+            last_image: Arc::new(Mutex::new(0)),
             pending_switch: Arc::new(Mutex::new(false)),
         }
     }
@@ -3094,6 +3235,21 @@ impl ClipboardWatcher {
         self.network.publish_clip_image(png, w, h, shot);
     }
 
+    /// Send a picture and add it to the Recent list, so both paths (instant and the switch)
+    /// leave the same trace.
+    async fn send_picture(&self, png: &[u8], w: u32, h: u32) {
+        self.send_image(png, w, h, true).await;
+        let thumb = clipboard_thumb(png, w, h, true);
+        if self.state.record_clipboard_item(
+            format!("Picture · {} × {}", w, h),
+            "out",
+            png.len() as u64,
+            thumb,
+        ) {
+            crate::commands::push_state(&self.app, &self.state);
+        }
+    }
+
     pub fn start(self: Arc<Self>) {
         tauri::async_runtime::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(400));
@@ -3102,7 +3258,7 @@ impl ClipboardWatcher {
             loop {
                 interval.tick().await;
 
-                let (on, send, images, max_kb, mode, driven) = {
+                let (on, send, images, max_kb, mode, driving) = {
                     let s = self.state.inner.read();
                     (
                         s.clipboard.enabled,
@@ -3110,7 +3266,10 @@ impl ClipboardWatcher {
                         s.clipboard.images,
                         s.clipboard.max_kb.max(1),
                         s.clipboard.mode.clone(),
-                        s.input == "driven",
+                        // "driving" = the pointer is on the other computer; that is the moment
+                        // a held item crosses. "driven" is the opposite direction, and the two
+                        // were swapped here while the comment said otherwise.
+                        s.input == "driving",
                     )
                 };
 
@@ -3140,7 +3299,7 @@ impl ClipboardWatcher {
                     if changed && !text.is_empty() {
                         saw_text = true;
                         if !echo {
-                            self.handle_local_text(text, send, &mode, driven, max_kb).await;
+                            self.handle_local_text(text, send, &mode, driving, max_kb).await;
                         }
                     }
                 }
@@ -3148,27 +3307,23 @@ impl ClipboardWatcher {
                 // If no text changed and every 2 cycles (~800 ms), look for pictures.
                 if !saw_text && ticks % 2 == 0 && images {
                     if let Some((png, w, h)) = cb.get_image_png() {
-                        let len = png.len();
+                        let fingerprint = image_fingerprint(&png);
                         let changed = {
-                            let mut last = self.last_image_len.lock();
-                            if len > 0 && *last != len {
-                                *last = len;
+                            let mut last = self.last_image.lock();
+                            if *last != fingerprint {
+                                *last = fingerprint;
                                 true
                             } else {
                                 false
                             }
                         };
-                        let echo = take_remote_image(len);
-                        if changed && !echo && send && (mode != "switch" || driven) && len <= 10 * 1024 * 1024 {
-                            self.send_image(&png, w, h, true).await;
-                            let thumb = clipboard_thumb(&png, w, h, true);
-                            if self.state.record_clipboard_item(
-                                format!("Picture · {} × {}", w, h),
-                                "out",
-                                len as u64,
-                                thumb,
-                            ) {
-                                crate::commands::push_state(&self.app, &self.state);
+                        let echo = take_remote_image(fingerprint);
+                        if changed && !echo && send && png.len() <= CLIP_IMAGE_MAX_BYTES {
+                            if clip_crosses_now(&mode, driving) {
+                                self.send_picture(&png, w, h).await;
+                            } else {
+                                // A picture waits for the switch exactly as text does.
+                                *self.pending_switch.lock() = true;
                             }
                         }
                     }
@@ -3176,7 +3331,7 @@ impl ClipboardWatcher {
 
                 // "When you switch": the item copied while the pointer was still here
                 // crosses the moment the pointer lands on the other computer.
-                if send && mode == "switch" && driven {
+                if send && mode == "switch" && driving {
                     let pending = {
                         let mut p = self.pending_switch.lock();
                         let was = *p;
@@ -3196,6 +3351,14 @@ impl ClipboardWatcher {
                                     crate::commands::push_state(&self.app, &self.state);
                                 }
                             }
+                        } else if images {
+                            // A held picture goes the same way, and the queue marker does not
+                            // care which of the two it was holding.
+                            if let Some((png, w, h)) = cb.get_image_png() {
+                                if png.len() <= CLIP_IMAGE_MAX_BYTES {
+                                    self.send_picture(&png, w, h).await;
+                                }
+                            }
                         }
                     }
                 }
@@ -3209,7 +3372,7 @@ impl ClipboardWatcher {
         text: String,
         send: bool,
         mode: &str,
-        driven: bool,
+        driving: bool,
         max_kb: u32,
     ) {
         if !send {
@@ -3223,7 +3386,9 @@ impl ClipboardWatcher {
             return;
         }
         self.state.set_clip_last_skip("");
-        if mode == "switch" && !driven {
+        if !clip_crosses_now(mode, driving) {
+            // "When you switch": it crosses when the pointer lands on the other computer, not
+            // when it is copied — so hold it unless the pointer is already over there.
             *self.pending_switch.lock() = true;
             return;
         }
@@ -3651,16 +3816,9 @@ pub mod hook_engine {
 
     fn hook_view(state: &AppState) -> HookView {
         let s = state.inner.read();
-        let os = s
-            .peer
-            .as_ref()
-            .or(s.client.as_ref())
-            .map(|p| p.os.to_ascii_lowercase());
-        let peer_modifier = match os {
-            Some(ref os) if os.starts_with("mac") || os.contains("darwin") => Some(0x5B),
-            Some(ref os) if os.starts_with("win") => Some(0x11),
-            _ => None,
-        };
+        // The same derivation the macOS hook and the hotkeys use; one place decides which
+        // modifier means "run this shortcut" on the driven computer.
+        let peer_modifier = peer_command_modifier_vk(&s);
         HookView {
             driving: s.input == "driving",
             driven: s.input == "driven",
@@ -4229,20 +4387,9 @@ pub mod hook_engine {
                         };
 
                         if is_double_tap {
-                            state.set_where_input("home");
-                            NativeInputInjector::release_all_keys();
-                            let new_snap = state.snapshot();
-                            let _ = app.emit("state-change", &new_snap);
-
-                            let home_msg = WireMessage {
-                                t: "kvm.home".to_string(),
-                                route: Some(state.mesh_end_route()),
-                                v: Some(1),
-                                ..Default::default()
-                            };
-                            net.send_packet_sync(home_msg);
-
-                            // Center cursor on local virtual desktop
+                            // One shared release sequence: end the role, drop the handover,
+                            // free held keys and re-arm the seam. Only the recenter differs.
+                            net.send_packet_sync(super::release_to_home(state, app));
                             NativeInputInjector::recenter_local_cursor();
                             return LRESULT(1);
                         }
@@ -4253,7 +4400,7 @@ pub mod hook_engine {
                     // Keyboard sharing off: keys typed here stay here, presses and
                     // releases alike, so a key held when the switch went off is not
                     // left down on either computer.
-                    if !view.keyboard && is_down {
+                    if !captured_key_goes(is_down, view.keyboard) {
                         return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
                     }
                     // A right Shift, Ctrl or Alt reported generically keeps its side,
@@ -4353,16 +4500,160 @@ pub mod hook_engine {
         )
     }
 
+    /// The point this app just warped the pointer to, and when its report stops being ours.
+    ///
+    /// `CGWarpMouseCursorPosition` moves the pointer with no marker an event tap can read: the
+    /// move comes back as an ordinary mouse-moved event. The time window could not stand in for
+    /// the marker, because a warp posted from the tap's own thread is delivered later than the
+    /// window. So the app's own warps were counted as the person's hand: the parked pointer
+    /// "walked home" on its own (the return test sees the whole park distance as travel home),
+    /// and the warp that puts the pointer back on the seam counted as a fresh push into the edge,
+    /// so it crossed straight back to the other computer — a loop that left the far pointer
+    /// pinned to the seam and unable to be moved away from it (`T080`).
+    static WARP_REPORT: parking_lot::Mutex<Option<(f64, f64, u64)>> =
+        parking_lot::Mutex::new(None);
+
+    /// How long the report of a warp may take to arrive.
+    const WARP_REPORT_GRACE_MS: u64 = 250;
+
+    /// The key each held press was forwarded as, by the keycode that made it.
+    ///
+    /// A key whose place the map does not know is sent as the character it produced
+    /// (`T081`), and that answer is only available on the press: the release carries no
+    /// character. Without this the release went to the raw keycode — keypad 2 pressed as
+    /// `2` and released as `T` — so the far computer kept `2` held down.
+    static FORWARDED_VK: parking_lot::Mutex<Vec<(u16, u32)>> = parking_lot::Mutex::new(Vec::new());
+
+    fn remember_forwarded_vk(keycode: u16, vk: u32) {
+        let mut held = FORWARDED_VK.lock();
+        held.retain(|(code, _)| *code != keycode);
+        held.push((keycode, vk));
+        if held.len() > 64 {
+            held.remove(0);
+        }
+    }
+
+    fn take_forwarded_vk(keycode: u16) -> Option<u32> {
+        let mut held = FORWARDED_VK.lock();
+        let at = held.iter().position(|(code, _)| *code == keycode)?;
+        Some(held.remove(at).1)
+    }
+
+    /// Expect the report of a warp to (`x`, `y`) from now until the grace runs out.
+    fn arm_warp_report_at(x: f64, y: f64, now_ms: u64) {
+        *WARP_REPORT.lock() = Some((x, y, now_ms.saturating_add(WARP_REPORT_GRACE_MS)));
+    }
+
+    /// Put the pointer somewhere and remember that the move it reports is ours.
+    ///
+    /// A warp leaves the mouse decoupled from the cursor for a moment, and the window
+    /// server spends that moment ignoring the hand: the pointer felt glued down while the
+    /// app warped on every event (`T083`). Asking for the two to be connected again right
+    /// away ends it, which is what makes a warp cheap enough to use while driving.
+    pub fn warp_quietly(x: f64, y: f64) {
+        note_injected_pointer(x, y);
+        arm_warp_report_at(x, y, super::now_millis());
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
+
+    /// The movement the device reported for this event, in points.
+    ///
+    /// Zero for anything this app (or a script) posted: a synthetic `CGEventCreateMouseEvent`
+    /// has no device behind it, which is exactly what makes a zero delta a reliable sign
+    /// that an event is not the hand (`T083`).
+    fn device_delta(event: CGEventRef) -> (f64, f64) {
+        unsafe {
+            (
+                macos_ffi::CGEventGetIntegerValueField(event, macos_ffi::kCGMouseEventDeltaX)
+                    as f64,
+                macos_ffi::CGEventGetIntegerValueField(event, macos_ffi::kCGMouseEventDeltaY)
+                    as f64,
+            )
+        }
+    }
+
+    /// How far to move the other pointer for this event.
+    ///
+    /// The device's own delta, not the distance from the park point. A warp is applied by
+    /// the window server on its own schedule, so the next event can arrive before it has
+    /// landed and the difference then carries the previous event's remainder; and every
+    /// movement that landed within a pixel of the park point was read as the report of our
+    /// own warp and thrown away, which lost most of a slow hand (`T083`: 20 events of 1 px
+    /// moved the far pointer 6 px). The delta is what the hand did: one pixel there is one
+    /// pixel here, every time.
+    ///
+    /// Synthetic input carries no delta, so the position is still the answer there.
+    fn driving_move_delta(
+        device_dx: f64,
+        device_dy: f64,
+        pt_x: f64,
+        pt_y: f64,
+        last_x: f64,
+        last_y: f64,
+    ) -> (f64, f64) {
+        if device_dx != 0.0 || device_dy != 0.0 {
+            (device_dx, device_dy)
+        } else {
+            (pt_x - last_x, pt_y - last_y)
+        }
+    }
+
+    /// Whether the hidden pointer has wandered far enough to be put back at the park point.
+    ///
+    /// Only two things matter while driving: the pointer must not reach a screen edge (there
+    /// it would stop moving, and a hot corner would fire) and it must not leave the screen
+    /// it started on. A box around the park point does both, and warping only when it is
+    /// left means one warp instead of one per event (`T083`).
+    fn needs_park_warp(
+        pt_x: f64,
+        pt_y: f64,
+        park_x: f64,
+        park_y: f64,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    ) -> bool {
+        /// How far the hidden pointer may drift before it is put back.
+        const PARK_BOX: f64 = 200.0;
+        /// How close to a screen edge is too close.
+        const PARK_EDGE_MARGIN: f64 = 40.0;
+        if (pt_x - park_x).abs() > PARK_BOX || (pt_y - park_y).abs() > PARK_BOX {
+            return true;
+        }
+        pt_x <= vx as f64 + PARK_EDGE_MARGIN
+            || pt_x >= (vx + vw) as f64 - PARK_EDGE_MARGIN
+            || pt_y <= vy as f64 + PARK_EDGE_MARGIN
+            || pt_y >= (vy + vh) as f64 - PARK_EDGE_MARGIN
+    }
+
+    /// Whether this event is the report of a warp this app just made.
+    fn is_our_warp_report(x: f64, y: f64, now_ms: u64) -> bool {
+        let mut report = WARP_REPORT.lock();
+        let Some((wx, wy, until)) = *report else {
+            return false;
+        };
+        if now_ms > until {
+            *report = None;
+            return false;
+        }
+        (x - wx).abs() <= 1.0 && (y - wy).abs() <= 1.0
+    }
+
     /// One shared source for the events this app posts, so the suppression interval can
     /// be shortened once instead of leaking a source per event.
     static mut EVENT_SOURCE: CGEventSourceRef = std::ptr::null_mut();
 
     /// Hide this computer's pointer while it is driving the other one.
     ///
-    /// The pointer is pinned to the seam so movement can be measured from it, and
-    /// leaving it visible there means a second arrow sits blinking on the edge while
-    /// the real one moves on the other screen. macOS keeps the hide count per
-    /// connection, so it comes back by itself if this process ever dies.
+    /// The pointer is kept near the middle of the screen (it is put back when it drifts out of
+    /// the box around the park point, `needs_park_warp`) and hidden, because leaving it visible
+    /// means a second arrow sits blinking on this screen while the real one moves on the other
+    /// screen. macOS keeps the hide count per connection, so it comes back by itself if this
+    /// process ever dies.
     pub fn set_cursor_hidden(hidden: bool) {
         unsafe {
             if hidden == CURSOR_HIDDEN {
@@ -4721,6 +5012,28 @@ pub mod hook_engine {
             return event;
         }
 
+        // A warp this app made is reported as an ordinary move at the point it asked for.
+        // Counting it as the person's hand is what made the pointer walk home by itself and
+        // cross back to the other computer on its own (`T080`).
+        //
+        // Only a move can be that report, and only a move with no movement of its own: this
+        // used to swallow *any* event whose position matched the warp, so a click made while
+        // the pointer stood on the park point never reached the other computer, and the hand's
+        // own slow movement around the park point was thrown away with it (`T083`).
+        {
+            let is_move_event = r#type == kCGEventMouseMoved
+                || r#type == kCGEventLeftMouseDragged
+                || r#type == kCGEventRightMouseDragged
+                || r#type == kCGEventOtherMouseDragged;
+            if is_move_event {
+                let (ddx, ddy) = device_delta(event);
+                let here = macos_ffi::CGEventGetLocation(event);
+                if ddx == 0.0 && ddy == 0.0 && is_our_warp_report(here.x, here.y, super::now_millis()) {
+                    return event;
+                }
+            }
+        }
+
         // Input this app injected (input forwarded from the other computer) is not the
         // local user. Without this the pointer, parked on the edge by the other computer,
         // counts as a fresh edge crossing and both computers start driving each other.
@@ -4735,6 +5048,20 @@ pub mod hook_engine {
             .as_millis() as u64;
         let last_injection_ms = LAST_INJECTION_TIMESTAMP_MS.load(std::sync::atomic::Ordering::Relaxed);
         let suppressed_by_time = !should_forward_captured_event(now_ms, last_injection_ms);
+        {
+            let here = macos_ffi::CGEventGetLocation(event);
+            log::debug!(
+                "[KVM] tap type={:?} at=({:.0},{:.0}) last_pt=({:.0},{:.0}) suppressed={} inj_age_ms={} input={:?}",
+                r#type,
+                here.x,
+                here.y,
+                LAST_PT.x,
+                LAST_PT.y,
+                suppressed_by_time,
+                now_ms.saturating_sub(last_injection_ms),
+                APP_STATE.as_ref().map(|s| s.snapshot().input.clone())
+            );
+        }
 
         if let (Some(state), Some(net), Some(app)) = (&APP_STATE, &NETWORK_MGR, &APP_HANDLE) {
             let here = CGEventGetLocation(event);
@@ -4946,7 +5273,7 @@ pub mod hook_engine {
                             let (park_x, park_y) = super::drive_park_point(vx, vy, vw, vh);
                             CGPoint { x: park_x as f64, y: park_y as f64 }
                         };
-                        let _ = CGWarpMouseCursorPosition(park_pt);
+                        warp_quietly(park_pt.x, park_pt.y);
                         LAST_PT = park_pt;
                         return std::ptr::null_mut();
                     }
@@ -4964,8 +5291,10 @@ pub mod hook_engine {
                             VIRTUAL_REMOTE_Y = 0.0;
                         }
                         let pt = CGEventGetLocation(event);
-                        let dx = pt.x - LAST_PT.x;
-                        let dy = pt.y - LAST_PT.y;
+                        let (device_dx, device_dy) = device_delta(event);
+                        let (dx, dy) = driving_move_delta(
+                            device_dx, device_dy, pt.x, pt.y, LAST_PT.x, LAST_PT.y,
+                        );
 
                         VIRTUAL_REMOTE_X += dx;
                         VIRTUAL_REMOTE_Y += dy;
@@ -5009,7 +5338,7 @@ pub mod hook_engine {
                                 SEAM_INSET,
                             );
                             let return_pt = CGPoint { x: rx as f64, y: ry as f64 };
-                            let _ = CGWarpMouseCursorPosition(return_pt);
+                            warp_quietly(return_pt.x, return_pt.y);
                             LAST_PT = return_pt;
                             // Standing on the seam it was left on is not a push back
                             // across it: the dwell has to be built up again.
@@ -5017,18 +5346,24 @@ pub mod hook_engine {
                             return std::ptr::null_mut();
                         }
 
+                        log::debug!("[KVM] driving move dx={:.1} dy={:.1} virt=({:.1},{:.1})", dx, dy, VIRTUAL_REMOTE_X, VIRTUAL_REMOTE_Y);
                         if dx.abs() > 0.0 || dy.abs() > 0.0 {
                             net.send_motion(dx, dy);
                         }
 
-                        // Put the pointer back at the park point before the next
-                        // event arrives, so every event carries only the movement
-                        // the hand made since the last one. This is what lets the
-                        // whole of a bigger screen be reached: the pointer here
-                        // never runs out of screen, because it is never allowed to
-                        // travel — its distance from the park point *is* this
-                        // event's movement.
-                        let _ = CGWarpMouseCursorPosition(LAST_PT);
+                        // The pointer's position here no longer carries the movement (that went
+                        // by the device's own delta), but it is still on this screen and would
+                        // eventually reach an edge, where it stops moving and a hot corner
+                        // fires. Put it back at the park point when it has left the box around
+                        // it — one warp instead of one per event, because each warp costs a
+                        // moment in which the hand is not read (`T083`).
+                        let (park_x, park_y) = super::drive_park_point(vx, vy, vw, vh);
+                        if needs_park_warp(pt.x, pt.y, park_x as f64, park_y as f64, vx, vy, vw, vh) {
+                            warp_quietly(park_x as f64, park_y as f64);
+                            LAST_PT = CGPoint { x: park_x as f64, y: park_y as f64 };
+                        } else {
+                            LAST_PT = pt;
+                        }
                         return std::ptr::null_mut();
                     }
                     kCGEventLeftMouseDown | kCGEventLeftMouseUp => {
@@ -5105,12 +5440,12 @@ pub mod hook_engine {
                         // Sharing off: presses stay here, so the window under the
                         // pointer still gets them; releases pass too, so a key held
                         // when the switch went off cannot stay stuck down.
-                        if !snap.kvm.keyboard && is_down {
+                        if !captured_key_goes(is_down, snap.kvm.keyboard) {
                             return event;
                         }
 
                         // Release hotkeys: Double-tap Right Option (61), Right Command (54), Right Control (62)
-                        if (keycode == 61 || keycode == 54 || keycode == 62) && is_down {
+                        if (keycode == 61 || keycode == 54 || keycode == 62) && is_down && is_driving {
                             static mut LAST_EMERGENCY_TAP: Option<std::time::Instant> = None;
                             let is_double_tap = unsafe {
                                 if let Some(prev) = LAST_EMERGENCY_TAP {
@@ -5128,25 +5463,16 @@ pub mod hook_engine {
                             };
 
                             if is_double_tap {
-                                state.set_where_input("home");
-                                NativeInputInjector::release_all_keys();
-                                let new_snap = state.snapshot();
-                                let _ = app.emit("state-change", &new_snap);
-
-                                let home_msg = WireMessage {
-                                    t: "kvm.home".to_string(),
-                                    route: Some(state.mesh_end_route()),
-                                    v: Some(1),
-                                    ..Default::default()
-                                };
-                                net.send_packet_sync(home_msg);
-
-                                let center_pt = CGPoint {
+                                // Same release sequence as Windows (and Linux): end the role,
+                                // drop the handover, free held keys, re-arm the seam. macOS
+                                // recenters through the same helper, then moves `LAST_PT` so the
+                                // next movement is measured from the new position.
+                                net.send_packet_sync(super::release_to_home(state, app));
+                                NativeInputInjector::recenter_local_cursor();
+                                LAST_PT = CGPoint {
                                     x: (vx + vw / 2) as f64,
                                     y: (vy + vh / 2) as f64,
                                 };
-                                let _ = CGWarpMouseCursorPosition(center_pt);
-                                LAST_PT = center_pt;
                                 return std::ptr::null_mut();
                             }
                         }
@@ -5188,46 +5514,60 @@ pub mod hook_engine {
                         // Sharing off: presses stay here, so the window under the
                         // pointer still gets them; releases pass too, so a key held
                         // when the switch went off cannot stay stuck down.
-                        if !snap.kvm.keyboard && is_down {
+                        if !captured_key_goes(is_down, snap.kvm.keyboard) {
                             return event;
                         }
 
-                        // Release hotkey check
-                        if (keycode == 61 || keycode == 62) && is_down {
-                            state.set_where_input("home");
-                            let new_snap = state.snapshot();
-                            let _ = app.emit("state-change", &new_snap);
-
-                            let home_msg = WireMessage {
-                                t: "kvm.home".to_string(),
-                                route: Some(state.mesh_end_route()),
-                                v: Some(1),
-                                ..Default::default()
-                            };
-                            net.send_packet_sync(home_msg);
-
-                            let center_pt = CGPoint {
+                        // Release hotkey check. Same guard and the same release sequence as the
+                        // double-tap above, so a stray press cannot half-release the handover.
+                        if (keycode == 61 || keycode == 62) && is_down && is_driving {
+                            net.send_packet_sync(super::release_to_home(state, app));
+                            NativeInputInjector::recenter_local_cursor();
+                            LAST_PT = CGPoint {
                                 x: (vx + vw / 2) as f64,
                                 y: (vy + vh / 2) as f64,
                             };
-                            let _ = CGWarpMouseCursorPosition(center_pt);
-                            LAST_PT = center_pt;
                             return std::ptr::null_mut();
                         }
 
-                        let vk = translate_modifier_vk(
-                            keycodes::macos_keycode_to_windows_vk(keycode) as u16,
-                            peer_command_modifier_vk(&snap),
-                        ) as u32;
                         // `ch`: what this key types on our layout, so shortcuts land on
                         // the right key on the other computer. `im`: the input method we
                         // are typing with, so the other side composes with its own.
-                        let ch = if is_down { mac_event_char(event, vk as u16) } else { None };
+                        let ch = if is_down {
+                            mac_event_char(event, keycodes::macos_keycode_to_windows_vk(keycode) as u16)
+                        } else {
+                            None
+                        };
+                        let placed = || {
+                            translate_modifier_vk(
+                                keycodes::macos_keycode_to_windows_vk(keycode) as u16,
+                                peer_command_modifier_vk(&snap),
+                            ) as u32
+                        };
+                        let vk = if is_down {
+                            let vk = if keycodes::is_mapped(keycode) {
+                                placed()
+                            } else {
+                                keycodes::forwarded_vk(keycode, ch)
+                            };
+                            remember_forwarded_vk(keycode, vk);
+                            vk
+                        } else {
+                            // The release has to reach the key the press went to.
+                            take_forwarded_vk(keycode).unwrap_or_else(placed)
+                        };
                         let im = if is_down && ch.is_some() {
                             crate::inputmethod::current_cached()
                         } else {
                             None
                         };
+                        log::debug!(
+                            "[KVM] key code={} vk=0x{:X} ch={:?} down={}",
+                            keycode,
+                            vk,
+                            ch,
+                            is_down
+                        );
                         let key_msg = WireMessage {
                             t: if is_down { "k.kd".to_string() } else { "k.ku".to_string() },
                             v: Some(1),
@@ -5241,7 +5581,9 @@ pub mod hook_engine {
                         // person typed it, and silence on both screens is the one
                         // answer that cannot be right.
                         if is_down {
-                            if net.send_packet_sync(key_msg) == 0 {
+                            let queued = net.send_packet_sync(key_msg);
+                            log::debug!("[KVM] key send vk=0x{:X} queued={}", vk, queued);
+                            if queued == 0 {
                                 return event;
                             }
                             mark_swallowed_down(keycode);
@@ -5267,6 +5609,125 @@ pub mod hook_engine {
         }
 
         event
+    }
+
+    /// `T080`: a warp's own report must never be read as the person's hand.
+    ///
+    /// The failure this pins was visible on the desk: drive the other computer, move the pointer,
+    /// and the pointer came home by itself (the park distance counted as travel home) and then
+    /// crossed back on its own (the seam warp counted as a fresh push into the edge), leaving the
+    /// far pointer pinned to the seam. Both were the same thing — the app's warps coming back as
+    /// ordinary mouse-moved events with nothing to mark them.
+    #[cfg(test)]
+    mod warp_report_tests {
+        use super::*;
+
+        #[test]
+        fn only_the_warp_point_is_swallowed() {
+            arm_warp_report_at(960.0, 540.0, 1_000);
+            assert!(is_our_warp_report(960.0, 540.0, 1_100), "the report of our own warp");
+            assert!(is_our_warp_report(960.4, 539.6, 1_100), "a point is a point to a pixel");
+            assert!(
+                !is_our_warp_report(700.0, 540.0, 1_100),
+                "the hand went somewhere else: that is movement, not our warp"
+            );
+        }
+
+        #[test]
+        fn a_report_that_arrives_late_is_not_swallowed_forever() {
+            arm_warp_report_at(960.0, 540.0, 1_000);
+            assert!(
+                !is_our_warp_report(960.0, 540.0, 1_000 + WARP_REPORT_GRACE_MS + 1),
+                "past the grace the point belongs to the hand again"
+            );
+            assert!(
+                !is_our_warp_report(960.0, 540.0, 1_000 + WARP_REPORT_GRACE_MS + 2),
+                "and the marker does not come back"
+            );
+        }
+    }
+
+    /// `T083`: a slow hand must arrive as it moved, and the pointer must only be warped
+    /// when it needs to be.
+    #[cfg(test)]
+    mod driving_move_tests {
+        use super::*;
+
+        #[test]
+        fn the_device_delta_is_what_the_hand_did() {
+            // One pixel at a time, right on top of the park point (960, 540): the old
+            // position difference was swallowed as our own warp report and the far
+            // pointer moved 6 px for 20 px of hand.
+            for i in 0..20 {
+                let pt = 961.0 + i as f64;
+                assert_eq!(
+                    driving_move_delta(1.0, 0.0, pt, 540.0, 960.0, 540.0),
+                    (1.0, 0.0),
+                    "each pixel of hand travel is one pixel, wherever the cursor stands"
+                );
+            }
+            assert_eq!(
+                driving_move_delta(5.0, -3.0, 965.0, 537.0, 960.0, 540.0),
+                (5.0, -3.0)
+            );
+        }
+
+        #[test]
+        fn synthetic_input_falls_back_to_the_position() {
+            // A scripted move has no device behind it: no delta, so the difference from
+            // where the pointer was last put still has to carry it.
+            assert_eq!(
+                driving_move_delta(0.0, 0.0, 1000.0, 560.0, 960.0, 540.0),
+                (40.0, 20.0)
+            );
+            assert_eq!(
+                driving_move_delta(0.0, 0.0, 960.0, 540.0, 960.0, 540.0),
+                (0.0, 0.0),
+                "the report of our own warp has no distance in it either"
+            );
+        }
+
+        #[test]
+        fn the_pointer_is_put_back_only_when_it_needs_to_be() {
+            let (vx, vy, vw, vh) = (0, 0, 1920, 1080);
+            let (px, py) = (960.0, 540.0);
+            assert!(!needs_park_warp(960.0, 540.0, px, py, vx, vy, vw, vh));
+            assert!(!needs_park_warp(1000.0, 600.0, px, py, vx, vy, vw, vh), "inside the box");
+            assert!(needs_park_warp(1200.0, 540.0, px, py, vx, vy, vw, vh), "out of the box");
+            assert!(
+                needs_park_warp(30.0, 540.0, 30.0, 540.0, vx, vy, vw, vh),
+                "standing in the edge margin, even at the park point"
+            );
+            assert!(
+                needs_park_warp(960.0, 1055.0, 960.0, 1055.0, vx, vy, vw, vh),
+                "near the bottom edge"
+            );
+        }
+    }
+
+    /// `T081`: the release must reach the key the press went to.
+    #[cfg(test)]
+    mod forwarded_key_tests {
+        use super::*;
+
+        #[test]
+        fn a_release_goes_to_the_key_its_press_used() {
+            // Keypad 2 is pressed as `2` (0x32) because the map has no place for code 84;
+            // its release carries no character, so it has to be remembered.
+            remember_forwarded_vk(84, 0x32);
+            assert_eq!(take_forwarded_vk(84), Some(0x32));
+
+            // Used once: a stray release does not land on a key pressed later.
+            assert_eq!(take_forwarded_vk(84), None);
+        }
+
+        #[test]
+        fn a_repeated_press_keeps_the_last_key_only() {
+            remember_forwarded_vk(78, 0xBD);
+            remember_forwarded_vk(78, 0xBD);
+            assert_eq!(take_forwarded_vk(78), Some(0xBD));
+            assert_eq!(take_forwarded_vk(78), None);
+        }
     }
 }
 
@@ -5321,9 +5782,9 @@ fn run_linux_x11_capture_loop(
     let mut virtual_remote_y: f64 = 0.0;
     let mut prev_mask: u16 = 0;
     let mut prev_keys: [u8; 32] = [0; 32];
-    // When the pointer last moved, and since when it has been held on the edge.
+    // When the pointer last moved. The hold on the edge is timed by the shared clock in
+    // `edge_poll_ready`, so there is no second one here to keep in step.
     let mut last_move_ms: u64 = 0;
-    let mut edge_held_since: Option<u64> = None;
 
     const BUTTON1_MASK: u16 = 1 << 8;
     const BUTTON2_MASK: u16 = 1 << 9;
@@ -5467,14 +5928,9 @@ fn run_linux_x11_capture_loop(
             }
             let push_recent = now_ms.saturating_sub(last_move_ms) <= dwell_ms + 250;
             let active_side = active_touching_edge(&state, root_x as f64, root_y as f64, vx, vy, vw, vh);
-            let touching = active_side.is_some();
-            let crossed = edge_hold_ready(
-                touching,
-                push_recent,
-                now_ms,
-                &mut edge_held_since,
-                dwell_ms,
-            );
+            // Same clock, same arming and same hold as the event-driven platforms; only the push
+            // that starts it is judged from movement instead of from the event arriving.
+            let crossed = edge_poll_ready(active_side, now_ms, dwell_ms, push_recent);
             if crossed {
                 let side = active_side.unwrap();
                 virtual_remote_x = 0.0;
@@ -5507,8 +5963,7 @@ fn run_linux_x11_capture_loop(
                     crate::mesh::CrossingTarget::Device(id) => id,
                     crate::mesh::CrossingTarget::Nobody => {
                         reset_edge_dwell();
-                        edge_held_since = None;
-                        continue;
+                                continue;
                     }
                     crate::mesh::CrossingTarget::Missing(id) => {
                         if state.note_crossing_refusal(&id, "not_connected") {
@@ -5516,8 +5971,7 @@ fn run_linux_x11_capture_loop(
                             let _ = app.emit("state-change", &s);
                         }
                         reset_edge_dwell();
-                        edge_held_since = None;
-                        continue;
+                                continue;
                     }
                 };
                 if request_pointer(&state, &network, &app, &target, side, entry, true).is_none() {
@@ -5526,8 +5980,7 @@ fn run_linux_x11_capture_loop(
                         let _ = app.emit("state-change", &s);
                     }
                     reset_edge_dwell();
-                    edge_held_since = None;
-                    continue;
+                        continue;
                 }
                 let new_snap = state.snapshot();
                 let _ = app.emit("state-change", &new_snap);
@@ -5547,31 +6000,9 @@ fn run_linux_x11_capture_loop(
             // time the other computer drove, with no way to take it back by hand.
             if local_pointer_input && !suppressed {
                 log::info!("[KVM] Local mouse took control back from the other computer");
-                // Read the handover route before giving it up: it is the answer the device that
-                // was driving compares against, and clearing the role would lose it.
-                let route = state.mesh_end_route();
-                state.set_where_input("home");
-                // Give up the mesh handover as well: the page stops saying "driven", and a
-                // late packet from the device that was driving is no longer the person's input.
-                state.mesh_local_takeover();
-                clear_driving_side();
-                crate::kvm::reset_pending_motion();
-                crate::fileclip::reset();
-                NativeInputInjector::release_all_keys();
-                // The pointer is standing on the seam the other computer left it
-                // on. Touching the mouse there is not a push back across it.
-                reset_edge_dwell();
-                edge_held_since = None;
-                let new_snap = state.snapshot();
-                let _ = app.emit("state-change", &new_snap);
-
-                let home_msg = WireMessage {
-                    t: "kvm.home".to_string(),
-                    route: Some(route),
-                    v: Some(1),
-                    ..Default::default()
-                };
-                network.send_packet_sync(home_msg);
+                // The same release sequence the hotkeys use: route read before the role is
+                // cleared, role and handover ended, keys freed, seam re-armed.
+                network.send_packet_sync(release_to_home(state, app));
 
                 last_x = root_x;
                 last_y = root_y;
@@ -5641,7 +6072,6 @@ fn run_linux_x11_capture_loop(
                 last_y = return_y;
                 // Standing on the seam it was left on is not a push back across it.
                 reset_edge_dwell();
-                edge_held_since = None;
                 prev_mask = mask;
                 prev_keys = keys;
                 continue;
@@ -5721,6 +6151,14 @@ fn run_linux_x11_capture_loop(
                         if (diff & (1 << bit)) != 0 {
                             let keycode = (byte_idx * 8 + bit) as u8;
                             let is_down = (keys[byte_idx] & (1 << bit)) != 0;
+                            // Keyboard sharing off: the press stays here, so the window under
+                            // the pointer still gets it. A release passes in either case, so a
+                            // key held when the switch went off cannot stay down on the other
+                            // computer. This loop had no gate at all, so typing reached the
+                            // other computer with the switch off.
+                            if !captured_key_goes(is_down, snap.kvm.keyboard) {
+                                continue;
+                            }
                             if let Some(vk) = x_keycode_to_vk(keycode) {
                                 network.send_packet_sync(WireMessage {
                                     t: if is_down { "k.kd".to_string() } else { "k.ku".to_string() },
@@ -5865,6 +6303,32 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_switch_holds_until_the_pointer_crosses() {
+        // "When you switch" held the wrong way round: the copy was sent on crossing *back*
+        // here, and the comment promised the opposite. One rule now answers both gates.
+        assert!(clip_crosses_now("instant", false), "instant sends with the pointer here");
+        assert!(clip_crosses_now("instant", true));
+        assert!(
+            !clip_crosses_now("switch", false),
+            "the pointer is still here, so it waits"
+        );
+        assert!(
+            clip_crosses_now("switch", true),
+            "the pointer landed on the other computer"
+        );
+
+        // A picture is recognised by its content: two pictures of the same size must not be
+        // mistaken for each other, which a length comparison did.
+        assert_eq!(image_fingerprint(&[1, 2, 3]), image_fingerprint(&[1, 2, 3]));
+        assert_ne!(image_fingerprint(&[1, 2, 3]), image_fingerprint(&[3, 2, 1]));
+        assert_ne!(
+            image_fingerprint(&[0u8; 8]),
+            image_fingerprint(&[1u8; 8]),
+            "same length, different picture"
+        );
+    }
+
+    #[test]
     fn remote_clipboard_echo_is_swallowed_once() {
         // The other computer put this on our clipboard: the watcher must not send it
         // back, and must not keep suppressing the same text after that one look.
@@ -5878,10 +6342,11 @@ mod tests {
 
     #[test]
     fn remote_clipboard_picture_echo_is_swallowed_once() {
-        note_remote_clipboard_image(4096);
-        assert!(take_remote_image(4096));
-        assert!(!take_remote_image(4096));
-        assert!(!take_remote_image(1024));
+        let picture = vec![7u8; 4096];
+        note_remote_clipboard_image(&picture);
+        assert!(take_remote_image(image_fingerprint(&picture)));
+        assert!(!take_remote_image(image_fingerprint(&picture)));
+        assert!(!take_remote_image(image_fingerprint(&vec![0u8; 4096])));
     }
 
     #[test]
@@ -5935,6 +6400,32 @@ mod tests {
         assert_eq!(macos_keycode_to_windows_vk(61), 0xA5); // Right Alt
         assert_eq!(macos_keycode_to_windows_vk(62), 0xA3); // Right Control
         assert_eq!(macos_keycode_to_windows_vk(54), 0x5C); // Right Command
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_unmapped_keycode_is_typed_by_its_character() {
+        use keycodes::*;
+
+        // A key the map knows travels as its place, character or not: the person who put
+        // their finger on the key next to `P` gets that key on the other computer even if
+        // the two layouts disagree.
+        assert!(is_mapped(27));
+        assert_eq!(forwarded_vk(27, Some('-')), 0xBD);
+        assert_eq!(forwarded_vk(27, Some('_')), 0xBD);
+
+        // A numeric keypad key has a code of its own (78 is keypad minus, 84 keypad 2).
+        // Sent as a raw virtual-key that is `N` and `T`, so typing a hyphen put a letter
+        // in the text instead (`T081`): with a character to go by, the character wins.
+        assert!(!is_mapped(78));
+        assert_eq!(macos_keycode_to_windows_vk(78), 0x4E); // what it used to become
+        assert_eq!(forwarded_vk(78, Some('-')), 0xBD);
+        assert!(!is_mapped(84));
+        assert_eq!(forwarded_vk(84, Some('2')), 0x32);
+
+        // Without a character — a key that produced none — the old answer stands rather
+        // than the packet carrying nothing.
+        assert_eq!(forwarded_vk(78, None), 0x4E);
     }
 
     #[test]
@@ -6148,8 +6639,10 @@ mod tests {
 
     #[test]
     fn test_edge_crossing_needs_a_deliberate_push() {
-        // Both halves in one test: the dwell clock is shared state, and two tests
-        // running at once would each see the other's touch.
+        // One test for the whole dwell: the clock is shared state, so two tests running at once
+        // would each see the other's touch — and now that the polling loop reads the same clock
+        // as the event-driven one, both forms are asserted here so they cannot drift apart.
+        let _lock = TEST_MUTEX.lock();
         reset_edge_dwell();
 
         // A pointer that is nowhere near the edge neither crosses nor starts a clock.
@@ -6193,6 +6686,66 @@ mod tests {
         assert!(!edge_push_ready("right", 1920.0, 500.0, 0, 0, 1920, 1080, 4_000, 360));
         assert!(!edge_push_ready("right", 1920.0, 500.0, 0, 0, 1920, 1080, 4_300, 360));
         assert!(edge_push_ready("right", 1920.0, 500.0, 0, 0, 1920, 1080, 4_360, 360));
+
+        // The polling loop (Linux) reads the same clock through `edge_poll_ready`, and the two
+        // forms must agree about everything except what starts the hold.
+        reset_edge_dwell();
+        // A pointer parked against the seam is not a push, however long it rests there.
+        assert!(!edge_poll_ready(Some("left"), 5_000, 160, false));
+        assert!(!edge_poll_ready(Some("left"), 9_000, 160, false));
+        // Seen away from the edge, it re-arms; then a push starts the clock.
+        assert!(!edge_poll_ready(None, 9_100, 160, true));
+        assert!(!edge_poll_ready(Some("left"), 9_200, 160, true));
+        assert!(!edge_poll_ready(Some("left"), 9_350, 160, true));
+        // Held past the dwell: the crossing happens, and the clock is cleared with the arming.
+        assert!(edge_poll_ready(Some("left"), 9_375, 160, true));
+        // A different edge does not inherit the clock from the one just left.
+        assert!(!edge_poll_ready(None, 9_400, 160, true));
+        assert!(!edge_poll_ready(Some("bottom"), 9_450, 160, true));
+        assert!(!edge_poll_ready(Some("right"), 9_500, 160, true));
+        assert!(!edge_poll_ready(Some("right"), 9_650, 160, true));
+        assert!(edge_poll_ready(Some("right"), 9_675, 160, true));
+        reset_edge_dwell();
+    }
+
+    #[test]
+    fn release_hotkey_parity() {
+        // Every platform releases the same way: the hotkey and the mouse take-back both run
+        // `release_to_home_state`, so this asserts the sequence once. It takes the shared test
+        // lock because `reset_edge_dwell` and the driving-side flag are process-wide.
+        let _lock = TEST_MUTEX.lock();
+
+        let state = AppState::new();
+        {
+            let mut s = state.inner.write();
+            // This computer is being driven, on route 7, with the partner named.
+            s.input = "driven".to_string();
+            s.kvm_state.mode = "driven".to_string();
+            s.mesh.role = "driven".to_string();
+            s.mesh.peer_route = 7;
+            s.mesh.partner = Some("peer-device".to_string());
+        }
+        set_driving_side("left");
+
+        let msg = release_to_home_state(&state);
+
+        // The home packet names the route the device that was driving compares against, and it
+        // had to be read *before* the role was cleared: a release that cleared first would send
+        // route 0 and the driving device would ignore it.
+        assert_eq!(msg.t, "kvm.home");
+        assert_eq!(msg.route, Some(7));
+        assert_eq!(msg.v, Some(1));
+
+        // Both places that say who is in control agree, and the handover is gone.
+        {
+            let s = state.inner.read();
+            assert_eq!(s.input, "home");
+            assert_eq!(s.kvm_state.mode, "home");
+            assert_eq!(s.mesh.role, "home");
+            assert!(s.mesh.partner.is_none());
+        }
+        // The seam is re-armed, not left mid-crossing, so the parked pointer cannot push back.
+        assert!(current_driving_side().is_none());
         reset_edge_dwell();
     }
 
@@ -6631,24 +7184,14 @@ mod tests {
     }
 
     #[test]
-    fn a_polled_edge_hold_needs_a_push_then_waits() {
-        let mut held: Option<u64> = None;
-        // Resting against the edge is not a push, however long it lasts.
-        assert!(!edge_hold_ready(true, false, 1_000, &mut held, 160));
-        assert!(!edge_hold_ready(true, false, 5_000, &mut held, 160));
-        assert!(held.is_none());
-        // A push starts the clock; nothing happens before the hold has passed.
-        assert!(!edge_hold_ready(true, true, 10_000, &mut held, 160));
-        assert!(!edge_hold_ready(true, true, 10_150, &mut held, 160));
-        assert!(held.is_some());
-        // Once the hold is over the crossing happens, even though the hand has
-        // stopped moving and the pointer is pinned to the edge.
-        assert!(edge_hold_ready(true, true, 10_175, &mut held, 160));
-        assert!(held.is_none());
-        // Leaving the edge clears a started hold.
-        assert!(!edge_hold_ready(true, true, 20_000, &mut held, 160));
-        assert!(!edge_hold_ready(false, true, 20_010, &mut held, 160));
-        assert!(held.is_none());
+    fn captured_key_gate_is_the_same_on_every_platform() {
+        // Linux had no keyboard gate at all: with "Keyboard" switched off, typing still went to
+        // the computer being driven, while Windows and macOS both kept the press here. The gate
+        // is one function now, so the three capture loops cannot drift apart again.
+        assert!(!captured_key_goes(true, false), "sharing off: the press stays here");
+        assert!(captured_key_goes(false, false), "sharing off: the release still travels, so nothing sticks");
+        assert!(captured_key_goes(true, true), "sharing on: the press travels");
+        assert!(captured_key_goes(false, true), "sharing on: the release travels");
     }
 
     #[test]

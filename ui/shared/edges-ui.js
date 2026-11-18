@@ -2,7 +2,7 @@
 // The arrangement control on the Multi-device page: where each device sits around this screen.
 //
 // Pure, so the rules are tested (shared/test/edges-ui.js) and the page only renders them. The rules
-// are the ones `src-tauri/src/mesh/edges.rs` enforces, and `ui/shared/kvm-edges.js` defines: one
+// are the ones `src-tauri/src/mesh/edges.rs` enforces, and `TwinDesk/ui/shared/kvm-edges.js` defines: one
 // device per side, one side per device, and a side that already leads to another device refuses a
 // new one rather than silently replacing it.
 //

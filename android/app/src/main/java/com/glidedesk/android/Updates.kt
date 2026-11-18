@@ -1,5 +1,5 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
-// Update check (shared/updates.js on the computers): asks GitHub for the latest release of
+// Update check (TwinDesk/ui/shared/updates.js on the computers): asks GitHub for the latest release of
 // GlideDesk, compares its tag with this app's version and picks this build's APK (the full one for
 // GlideDesk with notifications, the standard one otherwise). Nothing is installed here; Download
 // opens the APK (or the release page) in the browser.

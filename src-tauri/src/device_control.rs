@@ -1,7 +1,7 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
 // Device Control (devctl), Overview Settings, and HUD Display Module (GlideDesk Phase 4.3 Parity)
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use crate::state::AppState;
 use crate::commands::push_state;
 use crate::network::{NetworkManager, WireMessage};
@@ -157,22 +157,18 @@ pub fn show_hud(
     kind: String,
     text: String,
     sub: Option<String>,
-    app: AppHandle,
+    _app: AppHandle,
 ) -> Result<(), String> {
-    log::info!("[HUD] show_hud: kind={}, text={}, sub={:?}", kind, text, sub);
-    let payload = serde_json::json!({
-        "kind": kind,
-        "text": text,
-        "sub": sub.unwrap_or_default(),
-    });
-    let _ = app.emit("hud-show", &payload);
+    // There is no HUD surface in this app: `hud-show`/`hud-hide` were emitted at a listener that
+    // does not exist, so the command only looked like it had shown something. It records what was
+    // asked for and says plainly that nothing was drawn.
+    log::info!("[HUD] show_hud (no HUD surface in this build): kind={}, text={}, sub={:?}", kind, text, sub);
     Ok(())
 }
 
 #[tauri::command]
-pub fn hide_hud(app: AppHandle) -> Result<(), String> {
+pub fn hide_hud(_app: AppHandle) -> Result<(), String> {
     log::info!("[HUD] hide_hud");
-    let _ = app.emit("hud-hide", ());
     Ok(())
 }
 

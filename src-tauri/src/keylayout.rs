@@ -7,11 +7,17 @@
 // still undoes on an English PC (Ctrl+Y there). Without Ctrl/Cmd keys stay where they
 // are, and keys from an older app (no `ch`) are unchanged.
 //
-// The sender fills `ch` from the character the OS actually produced, so the mapping is
-// right on every layout. Capture is implemented on macOS (CGEventKeyboardGetUnicodeString);
-// Windows (ToUnicodeEx) and Linux (XKB) follow. The receiver maps a letter to its own key
-// through the US table below — accurate on a US layout; OS layout querying follows with
-// input-method support.
+// **This build is the older app in that respect.** Everything below is the *receiver*: it
+// reads `ch`/`im` and does the right thing with them. No capture path here sends either —
+// the reference fills them from a helper that reports what the layout types
+// (`shared/keylayout.js`, `KeyLayout.tag`), and this app has no such helper, so a key
+// leaves as its physical place. That is a supported, documented fallback (the same one an
+// older peer gets), not a silent failure, and it is recorded in `../docs/protocol.md`.
+//
+// Adding the sender means reading the character the OS actually produced on each platform
+// (CGEventKeyboardGetUnicodeString on macOS, ToUnicodeEx on Windows, XKB on Linux); the
+// receiver needs no change when that lands. It maps a letter to its own key through the US
+// table below — accurate on a US layout; OS layout querying follows with input methods.
 
 use std::collections::HashMap;
 

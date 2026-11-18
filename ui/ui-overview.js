@@ -1,30 +1,36 @@
 // GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE.
-// Overview tab: this PC's address and Connect by address on top, the
-// computers found nearby (always visible), the two computers, one switch per feature and
-// direction, and what is paired.
+// Dashboard: what is connected, what to do next, what just happened, and the two directions'
+// switches. Laid out like LinkMyMac's Dashboard — a setup banner, a tinted hero, a dashed drop
+// card, a Recent activity grid, then the deeper lists
+// (../specs/004-linkmymac-ui-redesign/evidence/tokens.md).
 'use strict';
 
 UI.tab({
   id: 'overview',
   order: 0,
-  title: 'Overview',
-  heading: 'GlideDesk',
-  desc: '',
+  title: 'Dashboard',
+  heading: 'Dashboard',
+  desc: 'Connect a device to bring everything together.',
   color: 'linear-gradient(#8e8e93, #636366)',
   badge: (s) => (s.link.state === 'identity_changed' || (s.discovery && !s.discovery.on) || s.found.some((d) => d.invited) ? 'warn' : ''),
   build(body) {
     const { el, api } = UI;
     const WHERE = { driving: 'You’re using {there}', driven: '{There} is using {me}' };
 
-    const linkLine = el('div', { class: 'hero-link' }, [el('span', { class: 'hero-pulse' })]);
-    const linkText = el('div', { class: 'hero-link-text' });
-    const pcName = el('div', { class: 'hero-name' });
-    const macName = el('div', { class: 'hero-name' });
-    const status = el('div', { class: 'hero-status' });
+    // ---- the setup banner: one sentence, one button, gone once it is done ----
+    const calloutText = el('p');
+    const calloutBtn = UI.button('Fix', () => {}, 'small primary');
+    const callout = el('div', { class: 'callout', hidden: true }, [
+      UI.tile('general', 'var(--warn)', 'sm'),
+      el('div', { class: 'grow' }, [el('h2', { text: 'Finish setup when you’re ready' }), calloutText]),
+      calloutBtn,
+    ]);
+
+    // ---- the hero: this computer's state, and the one button that changes it ----
     // The session: Disconnect it; Connect again after one (or Take over while another device has it).
     const discBtn = UI.button('Disconnect', () => api.disconnect(), 'small');
     const againBtn = UI.button('Connect', () => api.connectAgain(), 'small primary');
-    const sessionBtns = el('div', { class: 'hero-actions' }, [againBtn, discBtn]);
+    const sessionBtns = el('div', { class: 'hero-side' }, [againBtn, discBtn]);
     const netCancel = UI.button('Cancel', () => api.netCancel(), 'small');
     netCancel.hidden = true;
     const netLocation = UI.button('Location settings', () => api.netLocation(), 'small'); // joining needed Windows' Location
@@ -43,20 +49,119 @@ UI.tab({
     const hsForm = el('div', { class: 'hero-actions' }, [hsSsid, hsPass, hsJoin]);
     hsForm.hidden = true;
     let hsShown = false;
-    const peerDev = el('div', { class: 'device mac' });
-    const hero = el('div', { class: 'card hero' }, [
-      el('div', { class: 'hero-devices' }, [
-        el('div', { class: 'hero-device' }, [el('div', { class: 'device pc' }), pcName]),
-        el('div', { class: 'hero-mid' }, [linkLine, linkText]),
-        el('div', { class: 'hero-device' }, [peerDev, macName]),
-      ]),
-      status,
-      sessionBtns,
-      hsForm,
-      netCancel,
-      netLocation,
-      el('div', { class: 'hero-actions' }, [wifiBtn, hotspotBtn]),
+
+    const hero = UI.hero({ icon: 'phone', tint: 'var(--accent)', title: 'Pair a device' });
+    // The one action sits at the card's trailing edge, as the reference puts "Pair Device"; the
+    // rarer ones (Wi-Fi, hotspot) stay under the sentence, in the body.
+    hero.append(sessionBtns);
+    hero.body.append(el('div', { class: 'hero-actions' }, [netCancel, netLocation, wifiBtn, hotspotBtn]), hsForm);
+
+    // ---- the dashed card: send files, which works with or without a session ----
+    const sendBtn = UI.button('Choose files…', () => api.chooseSendFiles(), 'small primary');
+    const dropCard = UI.emptyCard({
+      icon: 'doc',
+      title: 'Send files',
+      text: 'Drop files here, or choose them. They go to the connected device.',
+      action: sendBtn,
+    });
+    dropCard.ondragover = (e) => { e.preventDefault(); if (!sendBtn.disabled) dropCard.classList.add('over'); };
+    dropCard.ondragleave = () => dropCard.classList.remove('over');
+    dropCard.ondrop = (e) => {
+      e.preventDefault();
+      dropCard.classList.remove('over');
+      if (sendBtn.disabled) return;
+      const picked = api.pathsOf([...e.dataTransfer.files]);
+      if (picked.length) api.sendFiles(picked);
+    };
+    window.addEventListener('dragover', (e) => e.preventDefault());
+
+    // ---- Recent activity: four cards, each a preview and a way in ----
+    const activityGrid = el('div', { class: 'activity-grid' });
+    const card = (title, icon, tint, tab) => {
+      const sub = el('p');
+      const content = el('div', { class: 'activity-body' });
+      const collapse = el('button', { class: 'collapse', attrs: { type: 'button', 'aria-label': 'Collapse ' + title, title: 'Collapse' } }, [UI.icon('chev')]);
+      const open = el('div', { class: 'row clickable', attrs: { role: 'button', tabindex: '0' } }, [
+        el('div', { class: 'text' }, [el('span', { class: 'label', text: 'Open ' + title })]),
+        el('span', { class: 'chev', text: '›' }),
+      ]);
+      const node = el('div', { class: 'card activity-card' }, [
+        el('div', { class: 'activity-head' }, [
+          UI.tile(icon, tint),
+          el('div', { class: 'grow' }, [el('h3', { text: title }), sub]),
+          collapse,
+        ]),
+        content,
+        el('div', { class: 'activity-more' }, [open]),
+      ]);
+      collapse.onclick = () => {
+        const shut = node.classList.toggle('collapsed');
+        collapse.setAttribute('aria-label', (shut ? 'Expand ' : 'Collapse ') + title);
+        collapse.title = shut ? 'Expand' : 'Collapse';
+      };
+      const go = () => UI.go(tab);
+      open.onclick = go;
+      open.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } };
+      activityGrid.append(node);
+      return { node, sub, content };
+    };
+
+    const actNotifs = card('Notifications', 'bell', '#ff3b30', 'notifications');
+    const actClip = card('Clipboard', 'clipboard', '#bf5af2', 'clipboard');
+    const actMsgs = card('Messages', 'message', '#34d399', 'messages');
+    const actScreen = card('Screen', 'display', '#0a84ff', 'mac-pc');
+
+    // Nothing to say yet is a line, not an empty box.
+    const quiet = (text) => el('div', { class: 'activity-quiet' }, [text]);
+    const line = (who, what) => el('div', { class: 'activity-line' }, [
+      el('span', { class: 'who', text: who }),
+      el('span', { class: 'what', text: what }),
     ]);
+
+    const hideSw = UI.switch((v) => setHidePreviews(v), { label: 'Hide previews' });
+    const hideChip = el('label', { class: 'chip chip-switch' }, [el('span', { text: 'Hide previews' }), hideSw.el]);
+    const PREVIEW_KEY = 'glidedesk.hidePreviews';
+    let hidePreviews = false;
+    try { hidePreviews = localStorage.getItem(PREVIEW_KEY) === '1'; } catch (e) { /* no storage: previews stay on */ }
+    hideSw.set(hidePreviews);
+    activityGrid.classList.toggle('activity-preview-hidden', hidePreviews);
+    function setHidePreviews(v) {
+      hidePreviews = !!v;
+      hideSw.set(hidePreviews);
+      activityGrid.classList.toggle('activity-preview-hidden', hidePreviews);
+      try { localStorage.setItem(PREVIEW_KEY, hidePreviews ? '1' : '0'); } catch (e) { /* nothing to do */ }
+    }
+
+    // ---- the deeper lists: who can be reached, what is paired, how it is set up ----
+    const addrVal = el('span', { class: 'value addr' });
+    const copyBtn = UI.button('Copy', () => UI.state && api.copyText((UI.state.addresses && UI.state.addresses[0]) || ''), 'small');
+    const addrRow = UI.row('{me}', '', [addrVal, copyBtn]);
+    const ipInput = el('input', { type: 'text', placeholder: '192.168.1.20', autocomplete: 'off', spellcheck: false, attrs: { 'aria-label': 'Address' } });
+    let asking = '';
+    const ipBtn = UI.button('Connect', async () => {
+      const v = ipInput.value.trim();
+      if (!v || asking) return;
+      asking = v;
+      render();
+      try { await api.connectAddress(v); } finally { asking = ''; render(); }
+    }, 'small primary');
+    ipInput.onkeydown = (e) => { if (e.key === 'Enter') ipBtn.click(); };
+    const ipRow = UI.row('Connect by address', '', [ipInput, ipBtn]);
+    const thisPcCard = UI.card('This computer', [addrRow, ipRow]);
+
+    const discRow = UI.row('Can’t look for computers on this network.', '', [UI.button('Fix firewall', () => api.fixFirewall(), 'small')]);
+    const foundList = el('div');
+    // General's two Bluetooth switches, here too: who can turn up through Bluetooth.
+    const bleSw = UI.switch((v) => api.setNet({ ble: v }), { label: 'Bluetooth with phones' });
+    const blePcSw = UI.switch((v) => api.setNet({ blePc: v }), { label: 'Bluetooth with computers' });
+    const bleRows = [UI.row('Bluetooth with phones', '', [bleSw]), UI.row('Bluetooth with computers', '', [blePcSw])];
+    const refresh = UI.button('Refresh', () => { // the list empties and fills again with whoever answers
+      api.refreshFound();
+      refresh.disabled = true;
+      refresh.textContent = 'Looking…';
+      setTimeout(() => { refresh.disabled = false; refresh.textContent = 'Refresh'; }, 1500);
+    }, 'small');
+    const foundCard = UI.card('Found nearby', [discRow, foundList, ...bleRows], { actions: [refresh] });
 
     // One switch per feature and direction, labels only; the row opens the tab.
     // macOnly: 'linux' = off only with a Linux peer (nothing uses it now: Linux has every row).
@@ -96,36 +201,6 @@ UI.tab({
     ];
     const pair = UI.dirCards({ rows: m2p }, { rows: p2m });
 
-    // ---- this PC + connect by address (always visible) ----
-    const addrVal = el('span', { class: 'value addr' });
-    const copyBtn = UI.button('Copy', () => UI.state && api.copyText((UI.state.addresses && UI.state.addresses[0]) || ''), 'small');
-    const addrRow = UI.row('{me}', '', [addrVal, copyBtn]);
-    const ipInput = el('input', { type: 'text', placeholder: '192.168.1.20', autocomplete: 'off', spellcheck: false, attrs: { 'aria-label': 'Address' } });
-    let asking = '';
-    const ipBtn = UI.button('Connect', async () => {
-      const v = ipInput.value.trim();
-      if (!v || asking) return;
-      asking = v;
-      render();
-      try { await api.connectAddress(v); } finally { asking = ''; render(); }
-    }, 'small primary');
-    ipInput.onkeydown = (e) => { if (e.key === 'Enter') ipBtn.click(); };
-    const ipRow = UI.row('Connect by address', '', [ipInput, ipBtn]);
-
-    // ---- found nearby (always visible) ----
-    const discRow = UI.row('Can’t look for computers on this network.', '', [UI.button('Fix firewall', () => api.fixFirewall(), 'small')]);
-    const foundList = el('div');
-    // General's two Bluetooth switches, here too: who can turn up through Bluetooth.
-    const bleSw = UI.switch((v) => api.setNet({ ble: v }), { label: 'Bluetooth with phones' });
-    const blePcSw = UI.switch((v) => api.setNet({ blePc: v }), { label: 'Bluetooth with computers' });
-    const bleRows = [UI.row('Bluetooth with phones', '', [bleSw]), UI.row('Bluetooth with computers', '', [blePcSw])];
-    const refresh = UI.button('Refresh', () => { // the list empties and fills again with whoever answers
-      api.refreshFound();
-      refresh.disabled = true;
-      refresh.textContent = 'Looking…';
-      setTimeout(() => { refresh.disabled = false; refresh.textContent = 'Refresh'; }, 1500);
-    }, 'small');
-
     // ---- a connected phone's wireless debugging, until it works (the Phone page has it too) ----
     const ADB = { needsPair: ['bad', 'Pair once'], waitingWifi: ['bad', 'Off'], connecting: ['muted', 'Looking…'], missing: ['bad', 'Missing'], error: ['bad', 'Problem'] };
     const adbPill = el('span', { class: 'pill bad' });
@@ -138,6 +213,7 @@ UI.tab({
     const adbCard = UI.card('Phone screen, mouse and keyboard', [adbRow, adbPairRow]);
 
     const pairedList = el('div');
+    const pairedCard = UI.card('Paired', [pairedList]);
 
     // Wi-Fi Direct between the two computers (transport/wifi.rs): for when they are
     // not on a network they share. Windows hosts a small network, the other joins
@@ -205,23 +281,6 @@ UI.tab({
         btOfferSw.set(false);
         directSay(String((e && e.message) || e), true);
       }
-    }
-    // After joining, the other computer turns up at a new address; connect there,
-    // so the session really runs over the direct network.
-    function dialOnNewNetwork() {
-      const was = (UI.state && UI.state.peer && UI.state.peer.address) || '';
-      const started = Date.now();
-      const look = () => {
-        const st = UI.state || {};
-        const peer = (st.found || []).find((p) => p.address && p.address !== was
-          && st.paired && (p.name === st.paired.macName || p.id === st.paired.macId));
-        if (peer) {
-          api.connectAddress(peer.address + ':' + (peer.port || 47800)).catch(() => {});
-          return;
-        }
-        if (Date.now() - started < 15000) setTimeout(look, 800);
-      };
-      setTimeout(look, 600);
     }
     async function findOverBluetooth() {
       btFind.disabled = true;
@@ -343,18 +402,34 @@ UI.tab({
     window.addEventListener('focus', refreshBtCaps);
 
     body.append(
-      UI.card('', [addrRow, ipRow]),
-      UI.card('Found nearby', [discRow, foundList, ...bleRows], { actions: [refresh] }),
+      callout,
       hero,
+      dropCard,
+      UI.sectionTitle('Recent activity', hideChip),
+      activityGrid,
+      UI.sectionTitle('Connection'),
+      foundCard,
+      thisPcCard,
+      pairedCard,
       adbCard,
-      pair.el,
       directCard,
-      UI.card('Paired', [pairedList]),
+      UI.sectionTitle('What this computer shares'),
+      pair.el,
     );
+
+    // One sentence for whatever is still missing, with the button that fixes it.
+    function setupPending(s) {
+      const fw = s.firewall && s.firewall.ok === false && !s.firewall.checking;
+      const disc = s.discovery && s.discovery.on === false;
+      if (fw) return { text: 'The firewall is blocking GlideDesk, so other devices cannot find this one.', label: 'Fix firewall', act: () => api.fixFirewall() };
+      if (disc) return { text: s.discovery.error ? s.discovery.error + '.' : 'GlideDesk cannot look for devices on this network.', label: 'Open Settings', act: () => UI.go('general') };
+      return null;
+    }
 
     let last = null;
     let foundKey = '';
     let pairedKey = '';
+    let actKey = '';
     const render = () => last && update(last);
     const update = (s) => {
       last = s;
@@ -362,27 +437,35 @@ UI.tab({
       blePcSw.set(!!s.net && s.net.blePc === true);
       const l = s.link || { state: 'disconnected' };
       const connected = l.state === 'connected';
-      pcName.textContent = (s.device && s.device.name) || 'This PC';
       const p = UI.peer(s);
-      macName.textContent = s.peer ? s.peer.name : 'The other computer';
-      peerDev.className = 'device ' + UI.osClass(p.os);
-      if (UI.phoneWall && p.phone) peerDev.style.setProperty('--phone-wall', UI.phoneWall);
-      else peerDev.style.removeProperty('--phone-wall');
-      linkLine.className = 'hero-link' + (connected ? ' up' : '');
       const ble = s.net && s.net.transport === 'ble';
-      linkText.textContent = connected ? (l.rtt != null ? l.rtt + ' ms · ' : '') + UI.via(s)
-        : s.pairing ? 'Pairing…' : s.paired ? 'Connecting…' : 'Not connected';
+
+      // ---- the banner, the hero, the drop card ----
+      const pend = setupPending(s);
+      callout.hidden = !pend;
+      if (pend) {
+        calloutText.textContent = pend.text;
+        calloutBtn.textContent = pend.label;
+        calloutBtn.onclick = pend.act;
+      }
       const bad = l.state === 'identity_changed';
-      status.textContent = bad ? 'This ' + p.kind + ' looks different now. Forget it and pair again.'
-        : connected ? s.kvmState.message || (WHERE[s.input] || 'Connected').replace('{there}', p.the).replace('{There}', p.the.charAt(0).toUpperCase() + p.the.slice(1))
-          : s.peer ? 'Open GlideDesk on ' + s.peer.name + '.'
-            : 'Pick a computer below, or connect by address.';
-      status.classList.toggle('bad', bad);
-      // Disconnected here or by the other side, taken over, or in use by another device.
+      const peerName = (s.peer && s.peer.name) || (s.paired && s.paired.macName) || 'The other device';
+      hero.titleText.textContent = bad ? 'This device looks different'
+        : connected ? peerName
+          : s.pairing ? 'Pairing…'
+            : s.paired ? peerName
+              : 'Pair a device';
+      // One sentence under the title: the state, and what to do about it.
+      const at = (WHERE[s.input] || 'Connected').replace('{there}', p.the).replace('{There}', p.the.charAt(0).toUpperCase() + p.the.slice(1));
+      let say = bad ? 'This ' + p.kind + ' looks different now. Forget it and pair again.'
+        : connected ? (s.kvmState.message || at)
+          : s.pairing ? 'Check that both devices show the same code.'
+            : s.peer ? 'Open GlideDesk on ' + s.peer.name + '.'
+              : 'Pick a computer below, or connect by address.';
       const stopped = l.state === 'stopped';
       const busyBy = !connected && !stopped && l.busy;
       if (s.paired && !connected && (stopped || busyBy)) {
-        status.textContent = stopped ? (l.message || 'Disconnected').replace(/\{Name\}/g, s.paired.macName) + '.' : busyBy + '.';
+        say = stopped ? (l.message || 'Disconnected').replace(/\{Name\}/g, s.paired.macName) : busyBy;
       }
       discBtn.hidden = !connected;
       // One Connect for the paired computer, and it is here: the same action also
@@ -394,10 +477,12 @@ UI.tab({
       // Moving the session to Wi-Fi (files, screens through Bluetooth: netlink.js)
       const n = s.net || {};
       const moving = { hotspot: 'Switch on {name}’s hotspot, then type its name and password here.', asking: 'Asking {name} for Wi-Fi…', hosting: 'Starting Wi-Fi Direct for {name}…', joining: 'Joining ' + (n.ssid || 'Wi-Fi') + '…', joined: 'On Wi-Fi with {name}' }[n.state];
-      if (connected && !bad && (moving || n.state === 'failed')) {
-        status.textContent = n.state === 'failed' ? n.error || 'Wi-Fi didn’t come up' : moving;
-        status.classList.toggle('bad', n.state === 'failed');
-      }
+      const nFailed = n.state === 'failed';
+      if (connected && !bad && (moving || nFailed)) say = nFailed ? n.error || 'Wi-Fi didn’t come up' : moving;
+      else if (connected && !bad) say = (l.rtt != null ? l.rtt + ' ms · ' : '') + UI.via(s) + ' · ' + say;
+      hero.text.textContent = say;
+      hero.text.hidden = false;
+      hero.text.classList.toggle('bad', bad || nFailed);
       netCancel.hidden = !(connected && ['asking', 'hosting', 'joining', 'hotspot'].includes(n.state));
       hsForm.hidden = !(connected && n.state === 'hotspot');
       if (!hsForm.hidden && !hsShown) { // filled in once, not while typing
@@ -412,6 +497,53 @@ UI.tab({
       wifiBtn.textContent = wifiOn ? 'Back to Bluetooth' : 'Connect with Wi-Fi Direct';
       wifiBtn.hidden = !connected || !netCancel.hidden || !(wifiOn || ble);
       hotspotBtn.hidden = !connected || !netCancel.hidden || wifiOn || !ble || !UI.isPhone(s);
+
+      // The dashed card is the way to send something, so it stays useful without a session.
+      const canSend = !!(connected || (s.phone && s.phone.connected));
+      sendBtn.disabled = !canSend;
+      sendBtn.title = canSend ? '' : 'Connect a device first';
+
+      // ---- Recent activity ----
+      const ak = JSON.stringify([
+        s.notifs && [s.notifs.send, s.notifs.receive],
+        s.clipboard && [s.clipboard.enabled, (s.clipboard.history || []).slice(0, 2).map((h) => [h.at, h.dir, (h.text || '').slice(0, 40)])],
+        s.hub && [s.hub.messages, s.hub.unread],
+        s.stream && s.stream.state, s.pcScreen && s.pcScreen.mode,
+        s.peer && s.peer.name, hidePreviews,
+      ]);
+      if (ak !== actKey) {
+        actKey = ak;
+        const nf = s.notifs || {};
+        const nfOn = !!(nf.send || nf.receive);
+        actNotifs.sub.textContent = !nfOn ? 'Off' : nf.send && nf.receive ? 'Both ways' : nf.send ? 'To {name}' : 'From {name}';
+        actNotifs.content.replaceChildren(...(nfOn
+          ? [quiet('New notifications appear on the other screen as they arrive.')]
+          : [quiet('Turn it on to see the other screen’s notifications here.')]));
+
+        const cp = s.clipboard || {};
+        const hist = cp.history || [];
+        const newest = cp.enabled ? hist[0] : null;
+        actClip.sub.textContent = !cp.enabled ? 'Off' : hist.length ? hist.length + (hist.length === 1 ? ' item' : ' items') : 'Nothing yet';
+        actClip.content.replaceChildren(...(newest
+          ? [line(newest.dir === 'out' ? 'To ' + ((s.peer && s.peer.name) || 'them') : 'From ' + ((s.peer && s.peer.name) || 'them'),
+            newest.image ? (newest.image.shot ? 'Screenshot' : 'Picture') : (String(newest.text || '').replace(/\s+/g, ' ').trim().slice(0, 80) || '(whitespace)'))]
+          : [quiet(cp.enabled ? 'Copy on either device; it appears here.' : 'Turn it on to carry copies across.')]));
+
+        const hub = s.hub || {};
+        const unread = Number(hub.unread) || 0;
+        actMsgs.sub.textContent = !hub.messages ? 'Off' : unread ? unread + (unread === 1 ? ' unread' : ' unread') : 'Up to date';
+        actMsgs.content.replaceChildren(...[quiet(hub.messages
+          ? (unread ? 'Open Messages to read them.' : 'No unread messages.')
+          : 'Turn it on to read and send your phone’s texts here.')]);
+
+        const receiving = s.stream && s.stream.state === 'on';
+        const sharing = s.pcScreen && s.pcScreen.mode && s.pcScreen.mode !== 'off';
+        actScreen.sub.textContent = receiving ? 'Receiving' : sharing ? 'Sharing' : 'Off';
+        actScreen.content.replaceChildren(...[quiet(receiving
+          ? 'The other computer’s screen is in a window here.'
+          : sharing ? 'This screen is in a window on the other computer.'
+            : 'Neither screen is being shared.')]);
+      }
 
       for (const r of m2p.concat(p2m)) r.update(s);
 

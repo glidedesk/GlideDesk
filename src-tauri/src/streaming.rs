@@ -37,7 +37,9 @@ pub fn screen_state_message(state: &AppState) -> WireMessage {
     let (on, mode, remote, name) = {
         let s = state.inner.read();
         (
-            s.stream.share == "on",
+            // "Sharing" and "which mode" are the same fact: `apply_sharing` is the only writer
+            // of `pc_screen.mode`, so a second `stream.share` flag could only ever disagree.
+            s.pc_screen.mode != "off",
             s.pc_screen.mode.clone(),
             s.pc_screen.remote,
             s.about.pc.host.clone(),
@@ -63,25 +65,43 @@ pub fn announce_screen_state(state: &AppState, app: &AppHandle) {
     }
 }
 
-/// Start or stop sending this screen.
+/// Start or stop sending this screen, and record which mode it is in.
 ///
-/// Every control that can change it (the master switch, Off/Mirror/Extend, a request
-/// from the other computer) goes through here, so the switches, the capture engine and
-/// the other computer never disagree about whether the screen is being shared.
-pub fn apply_sharing(on: bool, state: &AppState, app: &AppHandle) {
+/// Every control that can change it (the master switch, Off/Mirror/Extend, the tray, a request
+/// from the other computer) goes through here, so the switches, the capture engine and the other
+/// computer never disagree about whether — or how — the screen is being shared. This is the only
+/// writer of `pc_screen.mode`.
+///
+/// `mode` is what was asked for (`mirror`/`extend`); `None` keeps the mode already set, so
+/// flipping the master switch does not pull an Extend setup back to Mirror.
+pub fn apply_sharing(mode: Option<&str>, on: bool, state: &AppState, app: &AppHandle) {
     let (max_height, mbps) = {
         let mut s = state.inner.write();
-        s.stream.share = if on { "on" } else { "off" }.to_string();
-        s.pc_screen.status = if on { "live" } else { "off" }.to_string();
-        if on {
-            if s.pc_screen.mode == "off" {
-                s.pc_screen.mode = "mirror".to_string();
-            }
-        } else {
+        if !on {
             s.pc_screen.mode = "off".to_string();
+        } else if let Some(m) = mode.filter(|m| *m == "mirror" || *m == "extend") {
+            s.pc_screen.mode = m.to_string();
+        } else if s.pc_screen.mode == "off" {
+            s.pc_screen.mode = "mirror".to_string();
+        }
+        // Mirror shares an existing display; Extend needs a virtual one of its own.
+        if s.pc_screen.mode == "mirror" {
+            s.pc_screen.virtual_settings.enabled = false;
+            s.stream.display_id = Some("display-0".to_string());
+            s.pc_screen.monitor = Some("display-0".to_string());
+        } else if s.pc_screen.mode == "extend" {
+            s.pc_screen.virtual_settings.enabled = true;
+            s.stream.display_id = None;
+            s.pc_screen.monitor = None;
         }
         (s.pc_screen.max_height, s.pc_screen.mbps)
     };
+
+    // "Live" is set from what the capture engine actually did, not from the request. Starting
+    // can fail (screen-recording permission, no engine, no display) and reporting live anyway
+    // left the page and the other computer claiming a stream that was never produced.
+    let mut live = false;
+    let mut failure = String::new();
     if let Some(bridge) = app.try_state::<NativeBridgeManager>() {
         // The Resolution and Quality choices decide how big and how sharp each frame
         // is, so they take effect for the frames sent from here on.
@@ -90,9 +110,28 @@ pub fn apply_sharing(on: bool, state: &AppState, app: &AppHandle) {
         );
         if on {
             bridge.start_broadcasting(app.clone());
-            let _ = bridge.screen_engine.start_streaming(12);
+            match bridge.screen_engine.start_streaming(12) {
+                Ok(()) => live = true,
+                Err(e) => {
+                    log::error!("[Sharing] capture did not start: {}", e);
+                    failure = e;
+                }
+            }
         } else {
             bridge.screen_engine.stop_streaming();
+        }
+    } else if on {
+        failure = "the capture engine is not available".to_string();
+        log::error!("[Sharing] {}", failure);
+    }
+
+    {
+        let mut s = state.inner.write();
+        s.pc_screen.status = if live { "live" } else { "off" }.to_string();
+        s.pc_screen.error = failure;
+        if on && !live {
+            // Do not leave the page showing Mirror/Extend while nothing is being sent.
+            s.pc_screen.mode = "off".to_string();
         }
     }
     announce_screen_state(state, app);
@@ -107,7 +146,7 @@ pub fn set_sharing(
     app: AppHandle,
 ) -> Result<(), String> {
     log::info!("[Sharing] set_sharing: on={}, by={:?}", on, by);
-    apply_sharing(on, &state, &app);
+    apply_sharing(None, on, &state, &app);
     Ok(())
 }
 
@@ -198,22 +237,9 @@ pub fn set_display_mode(
 ) -> Result<(), String> {
     let validated = validate_display_mode(&mode)?;
     log::info!("[Sharing] set_display_mode: {}", validated);
-    {
-        let mut s = state.inner.write();
-        s.pc_screen.mode = validated.to_string();
-        if validated == "mirror" {
-            s.pc_screen.virtual_settings.enabled = false;
-            s.stream.display_id = Some("display-0".to_string());
-            s.pc_screen.monitor = Some("display-0".to_string());
-        } else if validated == "extend" {
-            s.pc_screen.virtual_settings.enabled = true;
-            s.stream.display_id = None;
-            s.pc_screen.monitor = None;
-        }
-    }
-    // Off stops sharing; Mirror and Extend start it. Choosing a mode is how the
-    // master switch turns sharing on, so it has to start the stream too.
-    apply_sharing(validated != "off", &state, &app);
+    // Off stops sharing; Mirror and Extend start it. Choosing a mode is how the master switch
+    // turns sharing on, so it has to start the stream too — all of which `apply_sharing` does.
+    apply_sharing(Some(validated), validated != "off", &state, &app);
     Ok(())
 }
 

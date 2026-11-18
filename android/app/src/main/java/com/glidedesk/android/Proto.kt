@@ -27,7 +27,7 @@ object Proto {
     const val CLIP_IMAGE_PART_BYTES = 256 * 1024 // raw bytes per clip.image.part
     const val FILE_CHUNK_BYTES = 64 * 1024
     const val FILE_MAX_BYTES = 16L * 1024 * 1024 * 1024 * 1024 // protocol.js FILE_MAX_BYTES (16 TiB; was 4 GiB, #143)
-    // Fast files (shared/fastfile.js, docs/protocol.md "fx"): a file's bytes as one HTTPS stream on the
+    // Fast files (shared/fastfile.js, ../docs/protocol.md "fx"): a file's bytes as one HTTPS stream on the
     // session's port, never on Bluetooth or a Wi-Fi Direct group / hotspot (netlink.js GROUP_NETS).
     const val FX_PATH = "/glidedesk/fx/"
     const val FX_HEADER = "x-glidedesk-fx"
