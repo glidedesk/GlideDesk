@@ -117,6 +117,18 @@ impl Default for KeysState {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CursorPortalsState {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub mine: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub peers: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvmRuntimeState {
     pub mode: String,
@@ -125,6 +137,8 @@ pub struct KvmRuntimeState {
     pub message: String,
     #[serde(rename = "lockError", default)]
     pub lock_error: String,
+    #[serde(default)]
+    pub portals: CursorPortalsState,
 }
 
 impl Default for KvmRuntimeState {
@@ -135,6 +149,7 @@ impl Default for KvmRuntimeState {
             helper: String::new(),
             message: String::new(),
             lock_error: String::new(),
+            portals: CursorPortalsState::default(),
         }
     }
 }
@@ -188,6 +203,8 @@ pub struct KvmSettings {
     /// the edge, so extra distance cannot be measured there, but extra time can.
     #[serde(rename = "resistanceMs", default)]
     pub resistance_ms: u32,
+    #[serde(rename = "portalsOn", default)]
+    pub portals_on: bool,
 }
 
 impl Default for KvmSettings {
@@ -211,6 +228,7 @@ impl Default for KvmSettings {
             peer_screen: None,
             ble: true,
             resistance_ms: 0,
+            portals_on: false,
         }
     }
 }
@@ -567,6 +585,8 @@ pub struct FilesState {
     #[serde(default)]
     pub last: Option<FilesEvent>,
     #[serde(default)]
+    pub shelf: bool,
+    #[serde(default)]
     pub incoming: FilesIncoming,
     #[serde(default)]
     pub drag: FilesDrag,
@@ -732,6 +752,7 @@ impl Default for FilesState {
             current: None,
             queued: 0,
             last: None,
+            shelf: false,
             incoming: FilesIncoming::default(),
             drag: FilesDrag::default(),
         }

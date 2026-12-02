@@ -14,14 +14,18 @@
     PROBE_MS: 10000, // broadcast probe while not connected
     PROBE_REPLY_MS: 1500, // a unicast probe without a reply by then = nobody there
     DEVICE_STALE_MS: 10000, // found device dropped after this much silence
-    OS: { MAC: 'mac', WIN: 'win', LINUX: 'linux', ANDROID: 'android' },
+    OS: { MAC: 'mac', WIN: 'win', LINUX: 'linux', ANDROID: 'android', IOS: 'ios' },
     // A phone is a full peer in the one session: it connects only when asked (the Mac's phone
     // tile, its own Connect button, an invite) or to resume a session that just dropped, and it
     // replaces the computer. Computers are refused (busy) while it holds the session and for
     // PHONE_GRACE_MS after it drops, so a Wi-Fi blip doesn't hand the session back.
+    // Capable Macs allow a durable exact-phone return (hello rc:1), never a takeover. The phone
+    // keeps the last authenticated Mac until Stop/Forget/replacement; the Mac independently keeps
+    // its last Android owner. Legacy hosts still reject hello+resume instead of taking a session.
     PHONE_GRACE_MS: 30000,
     PING_MS: 1000,
     TIMEOUT_MS: 8000, // close the session after this much silence (a busy or throttled computer can miss a ping or two)
+    HELLO_TIMEOUT_MS: 4000, // no `welcome` this long after hello = try again (an answer comes at once; not the silence limit)
     // Multi-device only (../docs/mesh.md): many devices at once. A link that is selected, driving or being
     // driven keeps PING_MS/TIMEOUT_MS; the others are checked more rarely so ten links cost little.
     MAX_DEVICES: 10,
@@ -39,13 +43,14 @@
 
     // Mouse & keyboard sharing
     KVM_TAKE_TIMEOUT_MS: 1000, // owner goes home if no kvm.accept by then
-    KVM_SILENCE_MS: 6000, // while driving/driven: no message from the peer for this long = link lost
+    KVM_SILENCE_MS: 2000, // while driving/driven: no message from the peer for this long = link lost
     KVM_SILENCE_BLE_MS: 6000, // the same through Bluetooth (a slower, burstier link)
     KVM_MOVE_BLE_MS: 16, // through Bluetooth: cursor moves summed and sent at most this often
     KVM_BLE_BACKLOG: 512, // … and held (still summed) while this many bytes wait for the radio
     KVM_IP_BACKLOG: 64 * 1024, // on the network: moves held (still summed) while this many bytes wait on the socket
     KVM_MOVE_MAX_WAIT_MS: 16, // … but one goes at least this often (behind a big message the pointer still moves)
     KVM_CROSS_COOLDOWN_MS: 250, // no new crossing this soon after the last one, either way (the helpers' edges)
+    KVM_EDGE_DWELL_MS: 150, // an edge push crosses only once it lasted this long (with Edge resistance): the end of a quick flick doesn't
     KVM_MAX_BACKLOG: 64 * 1024, // backward-compatibility alias for KVM_IP_BACKLOG
     KVM_BACKLOG_DELAY_MS: 10, // delay between checks while socket send buffer drains
     HELPER_KEEPALIVE_MS: 500, // main -> helper keepalive while capturing

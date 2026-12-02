@@ -73,6 +73,7 @@ UI.tab({
     const layoutHint = el('div', { class: 'layout-hint' });
     const status = UI.inputStatus();
     const lock = UI.cursorLock();
+    const portals = window.CursorPortalsUI ? CursorPortalsUI.create() : null;
 
     body.append(
       pair.el,
@@ -83,6 +84,7 @@ UI.tab({
       el('div', { class: 'card-title', text: 'Where the other computer is' }),
       el('div', { class: 'card layout' }, [grid, layoutHint]),
     );
+    if (portals) body.append(portals.el);
 
     return (s) => {
       const k = s.kvm;
@@ -91,6 +93,7 @@ UI.tab({
       via.set(((s.phone || {}).bridge || {}).input || (((s.phone || {}).settings || {}).input === 'phone' ? 'phone' : 'adb'));
       status.update(s);
       lock.update(s);
+      if (portals) portals.update(s);
       speed.set(k.speed);
       reverse.set(k.reverseScroll);
       gestures.set(k.gestures !== false);
