@@ -85,7 +85,7 @@ fn resolve_dial_addr(target_addr: &str) -> Result<std::net::SocketAddr, String> 
 
 /// Pointer-motion coalescing.
 const MOTION_BACKLOG_LIMIT: u64 = 64 * 1024;
-const MOTION_MAX_WAIT: Duration = Duration::from_millis(20);
+const MOTION_MAX_WAIT: Duration = Duration::from_millis(16);
 const MOTION_RETRY_MS: u64 = 2;
 
 /// How many messages may be waiting before a screen frame is skipped.
@@ -1761,6 +1761,7 @@ impl MeshServer {
         log::info!("[MeshServer] WebSocket server listening on {}", addr);
 
         while let Ok((stream, peer_addr)) = listener.accept().await {
+            stream.set_nodelay(true).ok();
             let app = self.app.clone();
             let state = self.state.clone();
             let local_id = self.local_id.clone();
@@ -1792,6 +1793,7 @@ impl MeshServer {
         pending_pair: Arc<RwLock<Option<PendingPairSession>>>,
         tls_identity: Arc<crate::transport::tls::LocalTlsIdentity>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        stream.set_nodelay(true).ok();
         let mut peek_buf = [0u8; 3];
         let is_tls = if let Ok(n) = stream.peek(&mut peek_buf).await {
             n >= 3 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03

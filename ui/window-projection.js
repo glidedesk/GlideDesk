@@ -205,11 +205,24 @@
   if (window.glidedesk) {
     // The other computer's screen, one picture per frame.
     if (window.glidedesk.onScreenReceived) {
-      window.glidedesk.onScreenReceived((payload) => {
+      let decoding = false;
+      let pendingPayload = null;
+      const img = new Image();
+
+      function processNextFrame() {
+        if (!pendingPayload || decoding) return;
+        const payload = pendingPayload;
+        pendingPayload = null;
+        decoding = true;
+
         const src = payload && (payload.frame || payload.png || payload.data);
-        if (!src || typeof src !== 'string' || src.indexOf('data:image/') !== 0) return;
-        const img = new Image();
+        if (!src || typeof src !== 'string' || src.indexOf('data:image/') !== 0) {
+          decoding = false;
+          return;
+        }
+
         img.onload = () => {
+          decoding = false;
           if (canvas.width !== img.width || canvas.height !== img.height) {
             canvas.width = img.width;
             canvas.height = img.height;
@@ -218,8 +231,24 @@
           if (ctx) ctx.drawImage(img, 0, 0);
           if (overlay) overlay.classList.add('hidden');
           document.title = `GlideDesk — ${currentTitle}`;
+          if (pendingPayload) {
+            processNextFrame();
+          }
         };
+
+        img.onerror = () => {
+          decoding = false;
+          if (pendingPayload) {
+            processNextFrame();
+          }
+        };
+
         img.src = src;
+      }
+
+      window.glidedesk.onScreenReceived((payload) => {
+        pendingPayload = payload;
+        processNextFrame();
       });
     }
     if (window.glidedesk.onProjectionSetup) {

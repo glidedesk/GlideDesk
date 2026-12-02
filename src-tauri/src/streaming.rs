@@ -110,7 +110,7 @@ pub fn apply_sharing(mode: Option<&str>, on: bool, state: &AppState, app: &AppHa
         );
         if on {
             bridge.start_broadcasting(app.clone());
-            match bridge.screen_engine.start_streaming(12) {
+            match bridge.screen_engine.start_streaming(crate::media::bridge::DEFAULT_STREAMING_FPS) {
                 Ok(()) => live = true,
                 Err(e) => {
                     log::error!("[Sharing] capture did not start: {}", e);

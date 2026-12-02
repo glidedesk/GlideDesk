@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// 10 ms at a time, and one packet per callback would be mostly overhead.
 const AUDIO_PACKET_BYTES: usize = (48000 * 2 * 4) / 20;
 
+/// Default target frame rate for real-time native desktop screen streaming.
+pub const DEFAULT_STREAMING_FPS: u32 = 30;
+
 pub struct NativeBridgeManager {
     pub audio_engine: AudioEngine,
     pub player: AudioPlayer,
@@ -102,7 +105,7 @@ impl NativeBridgeManager {
                             base64::prelude::BASE64_STANDARD.encode(&frame)
                         )),
                         bytes: Some(size),
-                        fps: Some(12),
+                        fps: Some(DEFAULT_STREAMING_FPS),
                         ..Default::default()
                     };
                     if let Some(net) = app_screen.try_state::<NetworkManager>() {
@@ -136,7 +139,8 @@ pub fn stop_audio_capture(bridge: State<'_, NativeBridgeManager>, app: AppHandle
 #[tauri::command]
 pub fn start_screen_streaming(fps: u32, bridge: State<'_, NativeBridgeManager>, app: AppHandle) -> Result<(), String> {
     bridge.start_broadcasting(app);
-    bridge.screen_engine.start_streaming(fps)
+    let target_fps = if fps == 0 { DEFAULT_STREAMING_FPS } else { fps };
+    bridge.screen_engine.start_streaming(target_fps)
 }
 
 #[tauri::command]

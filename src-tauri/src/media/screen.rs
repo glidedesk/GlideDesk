@@ -58,24 +58,19 @@ mod macos_capture {
             let len = CFDataGetLength(data_ref) as usize;
             let ptr = CFDataGetBytePtr(data_ref);
 
-            let mut rgba = Vec::with_capacity(width * height * 4);
+            let mut rgba = vec![0u8; width * height * 4];
             if !ptr.is_null() && len >= height * bytes_per_row {
                 let slice = std::slice::from_raw_parts(ptr, len);
                 for y in 0..height {
                     let row_start = y * bytes_per_row;
-                    for x in 0..width {
-                        let px_idx = row_start + x * 4;
-                        if px_idx + 3 < len {
-                            // macOS screen bitmap is BGRA; convert to RGBA
-                            let b = slice[px_idx];
-                            let g = slice[px_idx + 1];
-                            let r = slice[px_idx + 2];
-                            let a = slice[px_idx + 3];
-                            rgba.push(r);
-                            rgba.push(g);
-                            rgba.push(b);
-                            rgba.push(a);
-                        }
+                    let dst_row = y * width * 4;
+                    let src_row = &slice[row_start..row_start + width * 4];
+                    let dst_row_slice = &mut rgba[dst_row..dst_row + width * 4];
+                    for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row_slice.chunks_exact_mut(4)) {
+                        dst_px[0] = src_px[2]; // R
+                        dst_px[1] = src_px[1]; // G
+                        dst_px[2] = src_px[0]; // B
+                        dst_px[3] = src_px[3]; // A
                     }
                 }
             }
@@ -156,16 +151,12 @@ mod windows_capture {
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
 
-            // Convert BGRA to RGBA
-            let mut rgba = Vec::with_capacity(bgra.len());
-            for chunk in bgra.chunks_exact(4) {
-                rgba.push(chunk[2]);
-                rgba.push(chunk[1]);
-                rgba.push(chunk[0]);
-                rgba.push(chunk[3]);
+            // Convert BGRA to RGBA in place
+            for chunk in bgra.chunks_exact_mut(4) {
+                chunk.swap(0, 2);
             }
 
-            Ok((width as u32, height as u32, rgba))
+            Ok((width as u32, height as u32, bgra))
         }
     }
 }
@@ -193,16 +184,12 @@ pub fn convert_x11_image_to_rgba(
         ));
     }
 
-    let mut rgba = Vec::with_capacity(expected_len);
-    for chunk in data[..expected_len].chunks_exact(4) {
-        let b = chunk[0];
-        let g = chunk[1];
-        let r = chunk[2];
-        let a = if depth == 32 && chunk[3] > 0 { chunk[3] } else { 255 };
-        rgba.push(r);
-        rgba.push(g);
-        rgba.push(b);
-        rgba.push(a);
+    let mut rgba = vec![0u8; expected_len];
+    for (src_chunk, dst_chunk) in data[..expected_len].chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        dst_chunk[0] = src_chunk[2];
+        dst_chunk[1] = src_chunk[1];
+        dst_chunk[2] = src_chunk[0];
+        dst_chunk[3] = if depth == 32 && src_chunk[3] > 0 { src_chunk[3] } else { 255 };
     }
 
     Ok(rgba)
@@ -360,6 +347,7 @@ impl ScreenEngine {
             const MAX_CONSECUTIVE_FAILURES: usize = 5;
 
             while capturing.load(Ordering::SeqCst) {
+                let start_time = std::time::Instant::now();
                 if let Some(ref sender) = tx {
                     match capture_display() {
                         Ok((width, height, rgba_data)) => {
@@ -403,7 +391,10 @@ impl ScreenEngine {
                         }
                     }
                 }
-                std::thread::sleep(interval);
+                let elapsed = start_time.elapsed();
+                if interval > elapsed {
+                    std::thread::sleep(interval - elapsed);
+                }
             }
             log::info!("Screen streaming capture thread exited");
         });

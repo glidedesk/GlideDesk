@@ -1711,6 +1711,12 @@ pub async fn send_wire_message(
         log::warn!("[Wire] Refused '{}' from the webview", pkt.t);
         return Err(format!("'{}' is not a packet a window may send", pkt.t));
     }
+    if pkt.t == "k.mm" {
+        if let (Some(dx), Some(dy)) = (pkt.dx, pkt.dy) {
+            network.send_motion(dx, dy);
+            return Ok(());
+        }
+    }
     network.send_packet(pkt).await;
     Ok(())
 }
