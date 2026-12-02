@@ -19,6 +19,7 @@ UI.tab({
     get: (s) => s.stream.state === 'on' || !!(s.stream.remote && s.stream.remote.on),
     set: (v) => (v ? UI.api.openMonitor() : UI.api.remoteScreen({ share: false })),
     disabled: (s) => s.link.state !== 'connected' || !(s.stream.remote && s.stream.remote.remote),
+    needsPair: true, // the shell hides the header switch while nothing is paired
   },
   badge: (s) => (s.stream.state === 'on' || (s.stream.remote && s.stream.remote.on) ? 'on' : ''),
   build(body) {
@@ -57,6 +58,10 @@ UI.tab({
       const on = st.state === 'on';
       const connected = s.link.state === 'connected';
       openBtn.disabled = !connected;
+      // Nothing paired: no screen to open and no one to choose for, so neither control shows.
+      const anyone = UI.hasPair(s);
+      openBtn.hidden = !anyone;
+      mode.el.hidden = !anyone;
       openBtn.textContent = st.watching ? 'Show' : 'Open';
       const who = UI.peer(s).the;
       const sharing = on || !!(st.remote && st.remote.on); // on over there, maybe paused while nobody watches

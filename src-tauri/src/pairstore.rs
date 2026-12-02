@@ -30,6 +30,75 @@ fn with_file_lock<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Write one settings file so a reader never sees half of it.
+///
+/// Every store used a bare `fs::write`, which truncates first: a crash between the truncation and
+/// the last byte left a file `load_*` could only treat as unreadable and replace with defaults,
+/// and two writers (the tray and a page) could interleave into the same file. The temporary is
+/// written beside the target, flushed to the disk, then renamed over it. On Unix it carries
+/// `0600`: `pairs.json` holds the tokens that prove a peer, and none of these files is another
+/// user's business.
+fn write_atomic(path: &std::path::Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("[Store] Could not create {}: {}", dir.display(), e);
+            return;
+        }
+    }
+    // One temporary per write, hidden, in the same directory as the target (a rename across
+    // filesystems is a copy, and would not be atomic). Two writers of the same store — the tray
+    // and a page — get two temporaries, so neither can publish the other's half-written file;
+    // the last rename decides the content, whole either way.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "store".to_string());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", base, std::process::id(), seq));
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp);
+
+    match opened {
+        Ok(mut file) => {
+            use std::io::Write;
+            if let Err(e) = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()) {
+                log::warn!("[Store] Could not write {}: {}", tmp.display(), e);
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            drop(file);
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                log::warn!("[Store] Could not replace {}: {}", path.display(), e);
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // A file that was already there can keep its old mode through the rename on some
+                // systems; the store must never be group- or world-readable either way.
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Err(e) => log::warn!("[Store] Could not open {}: {}", tmp.display(), e),
+    }
+}
+
 /// One paired computer as it is written to disk. The token is included here and only here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredPeer {
@@ -226,11 +295,7 @@ pub fn save_files(files: &crate::state::FilesState) {
         drop_to_mac: files.drop_to_mac,
     };
     match serde_json::to_string_pretty(&file) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
-                log::warn!("[Files] Could not write {}: {}", path.display(), e);
-            }
-        }
+        Ok(text) => write_atomic(&path, &text),
         Err(e) => log::warn!("[Files] Could not encode files store: {}", e),
     }
 }
@@ -274,11 +339,7 @@ pub fn save_net(net: &crate::state::NetState) {
         ble_wifi_off: net.ble_wifi_off,
     };
     match serde_json::to_string_pretty(&file) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
-                log::warn!("[Net] Could not write {}: {}", path.display(), e);
-            }
-        }
+        Ok(text) => write_atomic(&path, &text),
         Err(e) => log::warn!("[Net] Could not encode net store: {}", e),
     }
 }
@@ -397,11 +458,7 @@ pub fn save_kvm(kvm: &crate::state::KvmSettings) {
     }
     let file = KvmFile::from_settings(kvm);
     match serde_json::to_string_pretty(&file) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
-                log::warn!("[KVM] Could not write {}: {}", path.display(), e);
-            }
-        }
+        Ok(text) => write_atomic(&path, &text),
         Err(e) => log::warn!("[KVM] Could not encode pointer settings: {}", e),
     }
 }
@@ -466,11 +523,7 @@ pub fn save_app(app: &crate::state::AppUiState) {
     }
     let file = AppFile::from_state(app);
     match serde_json::to_string_pretty(&file) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
-                log::warn!("[App] Could not write {}: {}", path.display(), e);
-            }
-        }
+        Ok(text) => write_atomic(&path, &text),
         Err(e) => log::warn!("[App] Could not encode the App switches: {}", e),
     }
 }
@@ -525,9 +578,7 @@ pub fn save_layout(side: &str, along: f64, edges: &crate::mesh::Edges) {
     }
     let file = LayoutFile { side: side.to_string(), along, edges: edges.clone() };
     if let Ok(text) = serde_json::to_string_pretty(&file) {
-        if let Err(e) = std::fs::write(&path, text) {
-            log::warn!("[Layout] Could not write {}: {}", path.display(), e);
-        }
+        write_atomic(&path, &text);
     }
 }
 
@@ -599,19 +650,7 @@ fn write_file(file: &PairFile) {
         }
     }
     match serde_json::to_string_pretty(file) {
-        Ok(text) => {
-            // Write beside, then rename: a reader never sees half a file, and a power cut cannot
-            // leave one either.
-            let tmp = path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, &text) {
-                log::warn!("[Pairs] Could not write {}: {}", tmp.display(), e);
-                return;
-            }
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                log::warn!("[Pairs] Could not replace {}: {}", path.display(), e);
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+        Ok(text) => write_atomic(&path, &text),
         Err(e) => log::warn!("[Pairs] Could not encode pair store: {}", e),
     }
 }
@@ -649,6 +688,60 @@ pub fn save(paired: &Option<PairedPeer>, fingerprints: &HashMap<String, String>)
             forgotten: previous.forgotten,
         };
         write_file(&file);
+    });
+}
+
+/// Where the projection window was last put by hand (`projection.rs`). One frame per kind of
+/// stream: a phone and the other computer's screen are different shapes and usually live in
+/// different places.
+pub fn projection_path() -> PathBuf {
+    let mut p = store_path();
+    p.set_file_name("projection.json");
+    p
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectionFile {
+    pub phone: Option<crate::projection::Rect>,
+    pub computer: Option<crate::projection::Rect>,
+}
+
+impl ProjectionFile {
+    pub fn get(&self, kind: crate::projection::Kind) -> Option<crate::projection::Rect> {
+        match kind {
+            crate::projection::Kind::Phone => self.phone,
+            crate::projection::Kind::Computer => self.computer,
+        }
+    }
+}
+
+pub fn load_projection() -> Option<ProjectionFile> {
+    let path = projection_path();
+    let text = read_stripped(&path)?;
+    match serde_json::from_str::<ProjectionFile>(&text) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            log::warn!("[Projection] Ignoring unreadable {}: {}", path.display(), e);
+            None
+        }
+    }
+}
+
+pub fn save_projection(kind: crate::projection::Kind, frame: crate::projection::Rect) {
+    if cfg!(test) {
+        return; // tests never touch the developer's real files
+    }
+    with_file_lock(|| {
+        let mut file = load_projection().unwrap_or_default();
+        match kind {
+            crate::projection::Kind::Phone => file.phone = Some(frame),
+            crate::projection::Kind::Computer => file.computer = Some(frame),
+        }
+        match serde_json::to_string_pretty(&file) {
+            Ok(text) => write_atomic(&projection_path(), &text),
+            Err(e) => log::warn!("[Projection] Could not encode the window frame: {}", e),
+        }
     });
 }
 
@@ -877,5 +970,44 @@ mod tests {
         let older: AppFile = serde_json::from_str("{}").unwrap();
         assert!(older.hud);
         assert!(AppFile::default().hud);
+    }
+
+    #[test]
+    fn a_store_file_is_replaced_whole_and_never_left_public() {
+        // Every store used a bare `fs::write`, which truncates in place: a crash left half a
+        // file and `load_*` then replaced the person's settings with defaults. The temporary is
+        // written beside and renamed over the target, so a reader sees the old file or the new
+        // one and nothing in between.
+        let dir = std::env::temp_dir().join(format!("gd-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("pairs.json");
+
+        write_atomic(&path, "{\"one\":1}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"one\":1}");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "the temporary must not be left behind");
+
+        // Replacing an existing file keeps working, and the result is the new text only.
+        write_atomic(&path, "{\"two\":2}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"two\":2}");
+
+        // The directory did not exist: `write_atomic` creates it.
+        let nested = dir.join("nested").join("files.json");
+        write_atomic(&nested, "{}");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "{}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // `pairs.json` holds the tokens that prove a peer; no other local user may read it.
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "store files are private to their owner");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

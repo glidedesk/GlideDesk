@@ -146,6 +146,8 @@
         }
         startBtn.textContent = on ? 'Stop' : 'Start';
         startBtn.disabled = !c.on || (!on && !!why);
+        // The other device's camera: with nothing paired there is no camera to start.
+        controls.hidden = !UI.hasPair(s);
         startBtn.title = !on && why ? UI.fill(why) : '';
         facingSeg.el.hidden = !phone;
         rotate.disabled = !on;

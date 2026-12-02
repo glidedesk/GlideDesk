@@ -130,44 +130,44 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 crate::state::apply_input_sharing(&mut full.kvm, on);
                 // A switch that comes back on after every restart looks like it did nothing.
                 crate::pairstore::save_kvm(&full.kvm);
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "share_keyboard" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.keyboard = !full.kvm.keyboard;
                 crate::pairstore::save_kvm(&full.kvm);
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "lock_cursor" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.locked = !full.kvm.locked;
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "drive_other" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.drive_other = !full.kvm.drive_other;
                 crate::pairstore::save_kvm(&full.kvm);
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "be_driven" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.kvm.be_driven = !full.kvm.be_driven;
                 crate::pairstore::save_kvm(&full.kvm);
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "share_screen" => {
                 // The tray is another control for the same switch, so it takes the same path as
@@ -192,33 +192,33 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.clipboard.share = !full.clipboard.share;
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "send_sound" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.audio.share = !full.audio.share;
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "drag_files" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.files.share_mac = !full.files.share_mac;
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "mount_files" => {
                 let state = app.state::<AppState>();
                 let mut full = state.inner.write();
                 full.files.mount_mac = !full.files.mount_mac;
-                let snap = full.clone();
                 drop(full);
-                let _ = app.emit("state-change", snap);
+                // `push_state` recomputes the derived fields a raw clone left stale.
+                crate::commands::push_state(app, &state);
             }
             "check_updates" => {
                 crate::platform::set_window_visible_policy(app, true);

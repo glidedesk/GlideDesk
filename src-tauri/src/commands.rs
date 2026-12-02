@@ -45,7 +45,9 @@ pub fn set_kvm(partial: Value, state: State<'_, AppState>, app: AppHandle) -> Re
             s.kvm.gestures = gestures;
         }
         if let Some(speed) = partial.get("speed").and_then(|v| v.as_f64()) {
-            s.kvm.speed = speed as f32;
+            // A multiplier the rest of the code divides and multiplies by: NaN or a negative
+            // value would make every pointer move unpredictable.
+            s.kvm.speed = if speed.is_finite() { speed.clamp(0.1, 10.0) as f32 } else { 1.0 };
         }
         if let Some(rev) = partial.get("reverseScroll").and_then(|v| v.as_bool()) {
             s.kvm.reverse_scroll = rev;
@@ -66,7 +68,7 @@ pub fn set_kvm(partial: Value, state: State<'_, AppState>, app: AppHandle) -> Re
             s.kvm.ble = ble;
         }
         if let Some(ms) = partial.get("resistanceMs").and_then(|v| v.as_u64()) {
-            s.kvm.resistance_ms = ms.min(u32::MAX as u64) as u32;
+            s.kvm.resistance_ms = ms.min(5_000) as u32;
         }
         // Pointer speed and the rest are preferences: keep them for the next launch.
         crate::pairstore::save_kvm(&s.kvm);
@@ -200,7 +202,13 @@ pub fn set_clipboard(
     network: State<'_, NetworkManager>,
     app: AppHandle,
 ) -> Result<(), String> {
-    log::info!("[Clipboard] set: {:?}", partial);
+    // Which settings changed, never their values: this payload carries the copied text itself
+    // (`text`), and a copied password in the log outlives the clipboard it came from.
+    let keys: Vec<&str> = partial
+        .as_object()
+        .map(|o| o.keys().map(|k| k.as_str()).collect())
+        .unwrap_or_default();
+    log::info!("[Clipboard] set: {:?}", keys);
     // The master switch (and its legacy name "share"). A direction switch (`send`/`receive`)
     // must never turn the whole tab off: `send` is only one of the two ways clipboard crosses.
     if let Some(enabled) = partial
@@ -231,11 +239,13 @@ pub fn set_clipboard(
     }
     if let Some(n) = partial.get("maxKB").and_then(|v| v.as_u64()) {
         let mut s = state.inner.write();
-        s.clipboard.max_kb = n.min(u32::MAX as u64) as u32;
+        // A text limit the webview may raise without bound is a memory limit it controls.
+        s.clipboard.max_kb = n.clamp(1, 16_384) as u32;
     }
     if let Some(n) = partial.get("historySize").and_then(|v| v.as_u64()) {
         let mut s = state.inner.write();
-        s.clipboard.history_size = n.min(u32::MAX as u64) as u32;
+        // Every push sends the whole history, so an unbounded count is repeated work forever.
+        s.clipboard.history_size = n.min(200) as u32;
     }
     if let Some(b) = partial.get("images").and_then(|v| v.as_bool()) {
         let mut s = state.inner.write();
@@ -818,9 +828,14 @@ pub async fn check_updates(state: State<'_, AppState>, app: AppHandle) -> Result
     let client = match client {
         Ok(c) => c,
         Err(e) => {
-            let mut s = state.inner.write();
-            s.updates.checking = false;
-            s.updates.error = format!("HTTP client error: {}", e);
+            // Every error branch below scopes its write: `push_state` takes the same lock, and
+            // `parking_lot` is not reentrant. Holding it across the call deadlocked the whole
+            // app — checking for updates while offline was enough to do it.
+            {
+                let mut s = state.inner.write();
+                s.updates.checking = false;
+                s.updates.error = format!("HTTP client error: {}", e);
+            }
             push_state(&app, &state);
             return Err(e.to_string());
         }
@@ -836,10 +851,12 @@ pub async fn check_updates(state: State<'_, AppState>, app: AppHandle) -> Result
     let res = match resp {
         Ok(r) => r,
         Err(e) => {
-            let mut s = state.inner.write();
-            s.updates.checking = false;
-            s.updates.error = format!("Network error: {}", e);
-            s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+            {
+                let mut s = state.inner.write();
+                s.updates.checking = false;
+                s.updates.error = format!("Network error: {}", e);
+                s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+            }
             push_state(&app, &state);
             return Err(e.to_string());
         }
@@ -847,10 +864,12 @@ pub async fn check_updates(state: State<'_, AppState>, app: AppHandle) -> Result
 
     if !res.status().is_success() {
         let err_msg = format!("GitHub answered {}", res.status());
-        let mut s = state.inner.write();
-        s.updates.checking = false;
-        s.updates.error = err_msg.clone();
-        s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+        {
+            let mut s = state.inner.write();
+            s.updates.checking = false;
+            s.updates.error = err_msg.clone();
+            s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+        }
         push_state(&app, &state);
         return Err(err_msg);
     }
@@ -858,10 +877,12 @@ pub async fn check_updates(state: State<'_, AppState>, app: AppHandle) -> Result
     let releases: Vec<GithubRelease> = match res.json().await {
         Ok(r) => r,
         Err(e) => {
-            let mut s = state.inner.write();
-            s.updates.checking = false;
-            s.updates.error = format!("JSON parse error: {}", e);
-            s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+            {
+                let mut s = state.inner.write();
+                s.updates.checking = false;
+                s.updates.error = format!("JSON parse error: {}", e);
+                s.updates.checked_at = chrono::Utc::now().timestamp_millis() as u64;
+            }
             push_state(&app, &state);
             return Err(e.to_string());
         }
@@ -921,9 +942,11 @@ pub async fn install_update(state: State<'_, AppState>, app: AppHandle) -> Resul
     let download = match download {
         Some(d) if !d.url.trim().is_empty() => d,
         _ => {
-            let mut s = state.inner.write();
-            s.updates.checking = false;
-            s.updates.error = "No update asset available for download".to_string();
+            {
+                let mut s = state.inner.write();
+                s.updates.checking = false;
+                s.updates.error = "No update asset available for download".to_string();
+            }
             push_state(&app, &state);
             return Err("No update asset available for download".to_string());
         }
@@ -1671,11 +1694,23 @@ pub async fn send_files_to_peer(
     Ok(batch_id)
 }
 
+/// The only packets the webview may put on the wire.
+///
+/// The projection window is the only caller (`ui/window-projection.js`): it forwards pointer and
+/// key input for the screen it shows. Everything else — `terminal.key`, `files.*`, `apps.launch`,
+/// `kvm.*` — belongs to Rust, and a webview compromise (an XSS, a malicious extension) must not
+/// become access to the whole protocol.
+const WEBVIEW_PACKETS: [&str; 6] = ["k.mm", "k.md", "k.mu", "k.wh", "k.kd", "k.ku"];
+
 #[tauri::command]
 pub async fn send_wire_message(
     pkt: crate::network::WireMessage,
     network: State<'_, NetworkManager>,
 ) -> Result<(), String> {
+    if !WEBVIEW_PACKETS.contains(&pkt.t.as_str()) {
+        log::warn!("[Wire] Refused '{}' from the webview", pkt.t);
+        return Err(format!("'{}' is not a packet a window may send", pkt.t));
+    }
     network.send_packet(pkt).await;
     Ok(())
 }
@@ -1843,12 +1878,10 @@ pub async fn show_projection_window(
     use tauri::Manager;
     if let Some(win) = app.get_webview_window("projection") {
         let _ = win.set_title(&format!("GlideDesk — {}", title));
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: (width as f64).clamp(320.0, 3840.0),
-            height: (height as f64).clamp(240.0, 2160.0),
-        }));
-        let _ = win.show();
-        let _ = win.set_focus();
+        // `width`/`height` are the shown window's pixels, not points (FR-008): they set the
+        // shape, and `projection` decides the size and place.
+        crate::projection::set_stream(&app, crate::projection::Kind::Computer, width, height);
+        crate::projection::show(&app, crate::projection::Kind::Computer);
         let _ = win.emit("projection-setup", serde_json::json!({
             "id": id,
             "title": title,
@@ -1856,6 +1889,17 @@ pub async fn show_projection_window(
             "height": height,
         }));
     }
+    Ok(())
+}
+
+/// The projection page saw a frame of a new size (FR-005). It reports each distinct size once.
+#[tauri::command]
+pub fn projection_frame_size(width: u32, height: u32, source: Option<String>, app: AppHandle) -> Result<(), String> {
+    let kind = match source.as_deref() {
+        Some("phone") => crate::projection::Kind::Phone,
+        _ => crate::projection::Kind::Computer,
+    };
+    crate::projection::set_stream(&app, kind, width.min(16384), height.min(16384));
     Ok(())
 }
 

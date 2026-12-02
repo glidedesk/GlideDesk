@@ -23,6 +23,7 @@ mod network;
 mod notifications;
 mod pairlimit;
 mod pairstore;
+mod projection;
 mod state;
 mod tray;
 mod phone;
@@ -217,6 +218,28 @@ fn main() {
                 }
             }
 
+            // The projection window: the red button hides it and stops watching, like the page's
+            // own ✕ — closing it for real would leave every later "Open" with no window to show
+            // (FR-009a). The person's own moves and resizes become its remembered frame.
+            if let Some(window) = app.get_webview_window("projection") {
+                let win = window.clone();
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        if let Some(state) = handle.try_state::<AppState>() {
+                            crate::parity::stop_watching(&state, &handle);
+                        } else {
+                            let _ = win.hide();
+                        }
+                    }
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        projection::on_moved_or_resized(&win);
+                    }
+                    _ => {}
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -263,6 +286,7 @@ fn main() {
             commands::get_parked_windows,
             commands::show_projection_window,
             commands::hide_projection_window,
+            commands::projection_frame_size,
             commands::set_projection_fullscreen,
             media::bridge::start_audio_capture,
             media::bridge::stop_audio_capture,

@@ -174,8 +174,9 @@ UI.tab({
     const cancelBtn = UI.button('Cancel', () => api.cancelDrop(), 'small');
     const outRow = UI.row('', '', [cancelBtn]);
     const inRow = UI.row('', '');
+    const sendCard = UI.card('', [sendRow, zone], { cls: 'keep-on' });
     body.append(
-      UI.card('', [sendRow, zone], { cls: 'keep-on' }),
+      sendCard,
       UI.card('', [keysRow], { cls: 'keep-on' }),
       pair.el,
       foldersCard,
@@ -196,6 +197,9 @@ UI.tab({
       zoneHint.textContent = !canSend ? '' : (multiCount > 1 ? `Broadcasts files simultaneously to all ${multiCount} connected mesh peers` : (p.phone ? 'They go to ' + p.the + '’s Downloads'
         : 'They go to ' + p.the + '’s Downloads, or the folder chosen there for received files'));
       sendBtn.disabled = !canSend;
+      // Nothing paired: nowhere to send, so the send row and the drop zone are not offered at all.
+      const anyone = UI.hasPair(s);
+      sendCard.hidden = !anyone;
       const b = f.batch;
       sendBar.hidden = !b;
       if (b) sendBar.firstChild.style.width = Math.floor((100 * b.sent) / Math.max(1, b.bytes)) + '%';
@@ -221,6 +225,8 @@ UI.tab({
       // need the folder mounted as a drive here. Requiring the mount switch made
       // Open do nothing at all unless that separate feature was turned on.
       openBtn.disabled = !other.available;
+      // The other computer's folder: nothing paired, nothing to open or mount.
+      macDrive.hidden = !anyone;
       if (browse.open && !other.available) browse.open = false;
       folderCard.hidden = !(browse.open && other.available);
       macDrive.setHint(m.mountMessage || (!f.mountMac || other.available ? ''

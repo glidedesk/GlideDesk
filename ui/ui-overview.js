@@ -502,6 +502,8 @@ UI.tab({
       const canSend = !!(connected || (s.phone && s.phone.connected));
       sendBtn.disabled = !canSend;
       sendBtn.title = canSend ? '' : 'Connect a device first';
+      // With nothing paired the card has nowhere to send to; the hero above says how to pair.
+      dropCard.hidden = !UI.hasPair(s);
 
       // ---- Recent activity ----
       const ak = JSON.stringify([

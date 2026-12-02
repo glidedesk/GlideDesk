@@ -388,6 +388,19 @@ const UI = {
     return String(t).replace(/\{(\w+)\}/g, (m, k) => (k in p ? p[k] : m));
   },
 
+  // Is there anyone to use a two-device control with? A paired computer (online or not), a guest
+  // that pairs with us, a live client, or a phone. With nobody, a control that only works across a
+  // pair is hidden rather than shown disabled: there is nothing it could wait for. A paired device
+  // that is merely offline keeps its controls, disabled, because it will come back.
+  hasPair: (s) => !!(s && (
+    s.paired ||
+    (Array.isArray(s.guests) && s.guests.length) ||
+    (Array.isArray(s.clients) && s.clients.length) ||
+    s.client ||
+    (s.link && s.link.state === 'connected') ||
+    (s.phone && s.phone.connected)
+  )),
+
   isPhone: (s) => !!(s && (
     (s.phone && s.phone.connected) ||
     (s.peer && s.peer.os === 'android' && s.link && s.link.state === 'connected') ||
@@ -510,6 +523,7 @@ const UI = {
         const p = UI.peer(s);
         lock.set(k.locked);
         lock.disable(!connected);
+        lockRow.hidden = !UI.hasPair(s); // locks the pointer between two computers
         key.set(s.keys.lockKeys);
         const where = k.mode === 'driving' ? p.name : p.me;
         const press = s.keys.lockKeys ? ' While the pointer is on ' + p.me + ', ' + UI.keysLabel(s.keys.lockKeys) + ' on either keyboard locks or unlocks it (each computer has its own key).' : '';

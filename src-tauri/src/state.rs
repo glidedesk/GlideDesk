@@ -248,6 +248,25 @@ pub struct NetState {
     pub location: bool,
 }
 
+/// Whether `GLIDEDESK_ALLOW_PLAINTEXT=1` turns the unencrypted transport on.
+///
+/// It is a development aid: with it, `ws://` is accepted and every packet — pairing token,
+/// clipboard, screen frames — crosses the network in the clear. A release build must not offer
+/// that at all, so the variable is read only in a debug build. `cfg!` is a compile-time constant,
+/// and the decision itself is a pure function of the build kind and the value, so the rule can be
+/// tested without setting a process-wide variable.
+fn allow_plaintext_from_env() -> bool {
+    let value = std::env::var("GLIDEDESK_ALLOW_PLAINTEXT").ok();
+    allow_plaintext(cfg!(debug_assertions), value.as_deref())
+}
+
+fn allow_plaintext(debug_build: bool, value: Option<&str>) -> bool {
+    debug_build
+        && value
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
 impl Default for NetState {
     fn default() -> Self {
         Self {
@@ -258,9 +277,7 @@ impl Default for NetState {
             transport: "wifi".to_string(),
             state: "idle".to_string(),
             rtt: None,
-            allow_plaintext: std::env::var("GLIDEDESK_ALLOW_PLAINTEXT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            allow_plaintext: allow_plaintext_from_env(),
             radio: String::new(),
             ble_off: false,
             error: String::new(),
@@ -3302,6 +3319,26 @@ pub fn whoami_host() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_transport_is_a_development_only_path() {
+        // `GLIDEDESK_ALLOW_PLAINTEXT=1` makes `ws://` acceptable, and then the pairing token,
+        // clipboard and screen frames cross the network in the clear. It exists for a debug
+        // build on a test desk and must never be reachable from a release one.
+        assert!(allow_plaintext(true, Some("1")));
+        assert!(allow_plaintext(true, Some("TRUE")));
+        assert!(!allow_plaintext(true, Some("0")));
+        assert!(!allow_plaintext(true, Some("yes")));
+        assert!(!allow_plaintext(true, None));
+        // The point of the rule: a release build ignores the variable entirely.
+        for value in [Some("1"), Some("true"), Some("TRUE"), Some("0"), None] {
+            assert!(
+                !allow_plaintext(false, value),
+                "a release build must ignore {:?}",
+                value
+            );
+        }
+    }
 
     /// One phone batch as its pipeline states it (`phone/wire.rs`).
     fn phone_row(at: u64, state: &str) -> crate::phone::wire::TransferRow {

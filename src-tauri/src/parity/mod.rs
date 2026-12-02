@@ -626,12 +626,11 @@ pub fn open_notified_app(id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_monitor(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     log::info!("[Monitor] Opening remote monitor / projection view");
-    let win = app
-        .get_webview_window("projection")
-        .ok_or_else(|| "Projection window not found in application manifest".to_string())?;
-    let _ = win.show();
-    let _ = win.unminimize();
-    let _ = win.set_focus();
+    if app.get_webview_window("projection").is_none() {
+        return Err("Projection window not found in application manifest".to_string());
+    }
+    // Placed beside the app and shaped like the other screen before it appears.
+    crate::projection::show(&app, crate::projection::Kind::Computer);
 
     {
         // `stream.state` is derived from `watching` in `snapshot()`, so this is the one thing

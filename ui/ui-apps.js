@@ -34,7 +34,7 @@ UI.tab({
       const a = s.apps;
       const connected = s.link.state === 'connected';
       pair.update(s); // the two direction switches follow the settings
-      listCard.hidden = !s.macApps.on;
+      listCard.hidden = !s.macApps.on || !UI.hasPair(s); // the other computer's apps: nobody paired, no list
       listCard.querySelector('.card-title > span').textContent = UI.peer(s).name + '’s apps';
       if (connected && s.macApps.on && !asked && !a.list.length) { asked = true; api.listApps(); }
       const pa = s.pcApps;
@@ -45,6 +45,7 @@ UI.tab({
       note.set(a.message || '');
       note.className = 'note ' + (/ is in Start/.test(a.message) ? 'info' : 'warn');
       refresh.disabled = !connected || a.loading;
+      refresh.hidden = !UI.hasPair(s); // asks the other computer for its apps
       const q = filter.value.trim().toLowerCase();
       const k = JSON.stringify([a.list.length, a.loading, connected, q, !!a.peerPc]);
       if (k === key) return;

@@ -188,6 +188,19 @@
     });
   }
 
+  // Tell the app the picture's real size once per distinct size, so it can give the window the
+  // picture's shape (../docs/ui.md, spec 005 FR-005). The app ignores it once the person has sized
+  // the window themselves.
+  let reportedSize = '';
+  function reportSize(w, h, source) {
+    const key = `${w}x${h}`;
+    if (!w || !h || key === reportedSize) return;
+    reportedSize = key;
+    if (window.glidedesk && window.glidedesk.projectionFrameSize) {
+      window.glidedesk.projectionFrameSize(w, h, source === 'phone' ? 'phone' : 'computer').catch(() => {});
+    }
+  }
+
   // Register Tauri event listeners
   if (window.glidedesk) {
     // The other computer's screen, one picture per frame.
@@ -201,6 +214,7 @@
             canvas.width = img.width;
             canvas.height = img.height;
           }
+          reportSize(img.width, img.height, payload.source);
           if (ctx) ctx.drawImage(img, 0, 0);
           if (overlay) overlay.classList.add('hidden');
           document.title = `GlideDesk — ${currentTitle}`;

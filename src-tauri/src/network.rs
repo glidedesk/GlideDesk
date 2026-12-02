@@ -142,6 +142,69 @@ pub fn file_route(t: &str) -> FileRoute {
     }
 }
 
+/// Whether a phone `file.*` packet may be handled on this session.
+///
+/// The file family is answered before the dispatcher's default-deny arm, so it used to be the one
+/// set of packets that skipped the authentication gate entirely: any host that reached the port
+/// could offer bytes and have them written into the received folder. A pipeline has no session of
+/// its own to check against — `FileIn` only knows its files — so the rule lives here, beside the
+/// routing decision.
+pub fn phone_file_allowed(authenticated: bool) -> bool {
+    authenticated
+}
+
+/// A wire-supplied identifier reduced to something that can only ever be one path component.
+///
+/// `batch_id` and `file_id` name a file in the transfer temp directory, and both arrive from the
+/// peer. A value like `../../x` is a path, not an id, so anything outside this whitelist becomes
+/// `_`: the result can never contain a separator, a parent segment or a leading dot, and it is
+/// never empty.
+pub fn safe_file_token(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if out.is_empty() {
+        out.push('x');
+    }
+    out
+}
+
+/// Where `files.chunk` writes while a batch is arriving.
+///
+/// One function for the three places that need the path (`files.batch` registers it,
+/// `files.chunk` and `files.done` fall back to it when the batch is not in the registry), so the
+/// name a chunk is written to is always the name the batch was opened with.
+fn transfer_part_path(batch_id: &str, file_id: &str) -> std::path::PathBuf {
+    crate::transport::transfer::default_temp_dir().join(format!(
+        "{}_{}.part",
+        safe_file_token(batch_id),
+        safe_file_token(file_id)
+    ))
+}
+
+/// Whether a `files.chunk` may be written at `offset`.
+///
+/// `written` is how many bytes this file already has, and `total` is what the batch declared.
+/// A range past the declared size would grow the file beyond what was agreed, and a gap would
+/// leave zeros in the middle of it. A range that starts before `written` but ends after it would
+/// rewrite bytes the receiver already accepted under a different chunk, so it is refused too.
+/// A pure re-send (`end <= written`) stays allowed: the sender retries the same chunk when its
+/// acknowledgement is lost.
+pub fn chunk_fits(offset: u64, len: u64, written: u64, total: u64) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    end <= total && (offset == written || end <= written)
+}
+
 /// The answer to a `file.pull` this build cannot serve (`Files.kt` falls back to `file.offer`).
 ///
 /// Answering beats silence: a sender waiting for a stream that never opens has no way to tell a
@@ -2106,7 +2169,21 @@ impl MeshServer {
         // The phone's file family is answered first and by its own pipelines
         // (`../specs/003-mount-without-adb/contracts/wire-file.md`). Left to the big match below
         // it fell into `_ =>` and a Save from Phone files did nothing at all (**T089**).
-        match file_route(pkt.t.as_str()) {
+        //
+        // Answered here, it also stood in front of the default-deny arm at the bottom of this
+        // function, which is the only place the rest of the protocol checks a pairing token: a
+        // host that had never paired could offer bytes and have them written. The families are
+        // refused before the dispatch, so no pipeline and no answer is reachable without it.
+        let route = file_route(pkt.t.as_str());
+        if route != FileRoute::No && !phone_file_allowed(*authenticated.read()) {
+            log::warn!(
+                "[Auth] Dropping unauthenticated phone file packet '{}' from {}",
+                pkt.t,
+                peer_addr
+            );
+            return;
+        }
+        match route {
             FileRoute::Receive => {
                 match app.try_state::<Arc<crate::phone::filein::FileIn>>() {
                     Some(filein) => {
@@ -2387,6 +2464,17 @@ impl MeshServer {
                 let _ = app.emit("state-change", &snap);
             }
             "kvm.layout" => {
+                // Which edge the other computer sits on, and how big its desktop is. Both are
+                // written to `layout.json` and decide where the pointer crosses, so a host that
+                // never paired must not be able to set them. This arm sits above the
+                // default-deny one and was the only family up there that did not check.
+                if !*authenticated.read() {
+                    log::warn!(
+                        "[Auth] Dropping unauthenticated kvm.layout packet from {}",
+                        peer_addr
+                    );
+                    return;
+                }
                 // Its desktop size, for scaling pointer movement sent there. This
                 // is learned even when the sides already agree.
                 if let (Some(w), Some(h)) = (pkt.sw, pkt.sh) {
@@ -2610,11 +2698,16 @@ impl MeshServer {
                 } else {
                     let granted = pkt.on.unwrap_or(false);
                     let user = pkt.user.clone().unwrap_or_default();
+                    // The name is the other computer's, and this side puts it on an `ssh` command
+                    // line and into `~/.ssh/config`. A name that is not a plain login name is
+                    // treated as no answer at all, never stored.
+                    let usable = granted && crate::terminal::valid_user(&user);
+                    let user = user.trim().to_string();
                     let message = pkt.message.clone().unwrap_or_default();
                     {
                         let mut s = state.inner.write();
-                        s.terminal.user = if granted { user } else { String::new() };
-                        s.terminal.status = if granted {
+                        s.terminal.user = if usable { user } else { String::new() };
+                        s.terminal.status = if usable {
                             "ready".to_string()
                         } else {
                             "unavailable".to_string()
@@ -3123,8 +3216,12 @@ impl MeshServer {
                 // Mouse wheel / trackpad scroll. The direction is decided where the
                 // scroll lands: the setting sits with the computer being driven, and
                 // that is also the one whose apps move under it.
-                let dx = pkt.dx.unwrap_or(0.0) as i32;
-                let dy = pkt.dy.unwrap_or(0.0) as i32;
+                //
+                // The deltas are the peer's, and an `as i32` cast saturates at the type's
+                // limits: one packet could ask an application to scroll by two billion units.
+                // A wheel notch is about 100, so ±10 000 leaves every real gesture intact.
+                let dx = pkt.dx.unwrap_or(0.0).clamp(-10_000.0, 10_000.0) as i32;
+                let dy = pkt.dy.unwrap_or(0.0).clamp(-10_000.0, 10_000.0) as i32;
                 let reverse = state.inner.read().kvm.reverse_scroll;
                 let (dx, dy) = if reverse { (-dx, -dy) } else { (dx, dy) };
                 crate::kvm::NativeInputInjector::mouse_wheel(dx, dy);
@@ -3347,9 +3444,34 @@ impl MeshServer {
                         if let Some(item) = item {
                             if let Some(ref b64) = item.png {
                                 use base64::Engine;
-                                if let Ok(png_bytes) =
-                                    base64::prelude::BASE64_STANDARD.decode(b64)
-                                {
+                                // The size limit used to be applied after the decode, so a peer
+                                // could make this side allocate whatever it liked before the
+                                // check ran. Base64 is never more than 4/3 of its bytes, so the
+                                // encoded length refuses an oversized picture before decoding,
+                                // and the decoded length is checked as well.
+                                let max_encoded = crate::kvm::CLIP_IMAGE_MAX_BYTES / 3 * 4 + 8;
+                                let decoded = if b64.len() > max_encoded {
+                                    log::warn!(
+                                        "[Clipboard] Refusing a picture of {} encoded bytes from {} (limit {} bytes)",
+                                        b64.len(),
+                                        peer_addr,
+                                        crate::kvm::CLIP_IMAGE_MAX_BYTES
+                                    );
+                                    None
+                                } else {
+                                    base64::prelude::BASE64_STANDARD.decode(b64).ok().filter(|bytes| {
+                                        let fits = bytes.len() <= crate::kvm::CLIP_IMAGE_MAX_BYTES;
+                                        if !fits {
+                                            log::warn!(
+                                                "[Clipboard] Refusing a decoded picture of {} bytes from {}",
+                                                bytes.len(),
+                                                peer_addr
+                                            );
+                                        }
+                                        fits
+                                    })
+                                };
+                                if let Some(png_bytes) = decoded {
                                     if crate::kvm::set_shared_clipboard_image(&png_bytes) {
                                         crate::kvm::note_remote_clipboard_image(&png_bytes);
                                         let w = item.w.unwrap_or(0);
@@ -4087,9 +4209,12 @@ impl MeshServer {
                 let declared: u64 = pkt
                     .total_bytes
                     .or_else(|| {
-                        pkt.batch_files
-                            .as_ref()
-                            .map(|f| f.iter().map(|i| i.size).sum())
+                        pkt.batch_files.as_ref().map(|f| {
+                            // Saturating: the sizes are the peer's, and a sum that overflows
+                            // would panic in a debug build before the limit below is checked.
+                            f.iter()
+                                .fold(0u64, |sum, item| sum.saturating_add(item.size))
+                        })
                     })
                     .unwrap_or(0);
                 if declared > crate::protocol::FILE_MAX_BYTES {
@@ -4107,15 +4232,26 @@ impl MeshServer {
 
                 let batch = if let Some(ref bfiles) = pkt.batch_files {
                     let file_tuples: Vec<(String, u64, String, Option<String>)> = bfiles.iter().map(|f| {
+                        // The name is kept as it came for the `file_id`: the sender derives that
+                        // id from the same string (`TransferBatch::new_with_checksums`), and a
+                        // chunk names the id it is for, so changing it here would make every
+                        // chunk of a name this side rewrites unfindable.
                         (f.name.clone(), f.size, f.sha256.clone(), None)
                     }).collect();
                     let mut b = crate::transport::transfer::TransferBatch::new_with_checksums(
                         batch_id.clone(),
                         file_tuples,
                     );
-                    let temp_dir = crate::transport::transfer::default_temp_dir();
                     for it in &mut b.items {
-                        it.temp_path = Some(temp_dir.join(format!("{}_{}.part", batch_id, it.file_id)).to_string_lossy().to_string());
+                        // The name is the peer's, and it becomes a file in the received folder.
+                        // One base name, no separators, no reserved device names — the same rule
+                        // the phone's own receive pipeline applies to an offer.
+                        it.filename = crate::phone::filein::safe_name(&it.filename);
+                        it.temp_path = Some(
+                            transfer_part_path(&batch_id, &it.file_id)
+                                .to_string_lossy()
+                                .to_string(),
+                        );
                     }
                     b
                 } else if let Some(FilesField::Names(ref names)) = pkt.files {
@@ -4178,21 +4314,44 @@ impl MeshServer {
                     return; // Corrupted chunk rejected; do not write to disk, do not ack
                 }
 
-                // 3. Write chunk into temp file at offset
+                // 3. The batch decides where this chunk goes and how far it may go. A file that
+                //    is not in the registry has no declared size, so there is nothing to check
+                //    the offset against and nothing to write into.
                 let transfer_mgr = app.state::<crate::transport::transfer::TransferManager>();
-                let temp_path = {
+                let (temp_path, written, total) = {
                     let batches = transfer_mgr.batches.read();
-                    batches.get(&batch_id).and_then(|b| {
-                        b.items.iter().find(|it| it.file_id == file_id).and_then(|it| it.temp_path.clone())
-                    })
+                    match batches
+                        .get(&batch_id)
+                        .and_then(|b| b.items.iter().find(|it| it.file_id == file_id))
+                    {
+                        Some(it) => (it.temp_path.clone(), it.transferred_bytes, it.total_bytes),
+                        None => {
+                            log::warn!(
+                                "[Files] Refusing a chunk for unknown file '{}' in batch '{}' from {}",
+                                file_id.escape_debug(),
+                                batch_id.escape_debug(),
+                                peer_addr
+                            );
+                            return;
+                        }
+                    }
                 };
+                if !chunk_fits(offset, chunk_len, written, total) {
+                    log::warn!(
+                        "[Files] Refusing a chunk at {}..{} ({} of {} written) in batch '{}' from {}",
+                        offset,
+                        offset + chunk_len,
+                        written,
+                        total,
+                        batch_id.escape_debug(),
+                        peer_addr
+                    );
+                    return;
+                }
 
                 let temp_path_buf = temp_path
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        crate::transport::transfer::default_temp_dir()
-                            .join(format!("{}_{}.part", batch_id, file_id))
-                    });
+                    .unwrap_or_else(|| transfer_part_path(&batch_id, &file_id));
 
                 use std::io::{Seek, SeekFrom, Write};
                 let write_res = std::fs::OpenOptions::new()
@@ -4211,8 +4370,9 @@ impl MeshServer {
                     return;
                 }
 
-                // 4. Update progress
-                let new_offset = offset + chunk_len;
+                // 4. Update progress. A re-sent chunk must not move the file backwards: the
+                //    acknowledgement it is waiting for names the furthest byte this file has.
+                let new_offset = written.max(offset + chunk_len);
                 {
                     let mut batches = transfer_mgr.batches.write();
                     if let Some(b) = batches.get_mut(&batch_id) {
@@ -4276,13 +4436,13 @@ impl MeshServer {
                         (file_id.clone(), None)
                     }
                 };
+                // Even the fallback name is the peer's, so it is reduced to one base name before
+                // it is joined to a folder.
+                let filename = crate::phone::filein::safe_name(&filename);
 
                 let temp_path_buf = temp_path
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        crate::transport::transfer::default_temp_dir()
-                            .join(format!("{}_{}.part", batch_id, file_id))
-                    });
+                    .unwrap_or_else(|| transfer_part_path(&batch_id, &file_id));
 
                 let computed_res = crate::transport::transfer::compute_file_sha256(&temp_path_buf);
                 match computed_res {
@@ -4296,7 +4456,11 @@ impl MeshServer {
                             let dl_dir =
                                 crate::transport::transfer::effective_received_dir(&chosen);
                             let _ = std::fs::create_dir_all(&dl_dir);
-                            let dest_path = dl_dir.join(&filename);
+                            // `unique_path` is the rule the phone pipeline already uses: a name
+                            // that is already there gets " 2", so a peer cannot silently replace
+                            // a file the person already received.
+                            let dest_path =
+                                crate::phone::filein::unique_path(&dl_dir, &filename, &[]);
                             let _ = std::fs::rename(&temp_path_buf, &dest_path)
                                 .or_else(|_| {
                                     std::fs::copy(&temp_path_buf, &dest_path)
@@ -6970,8 +7134,87 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_type_is_logged_by_name() {
-        // SC-006: a packet with no arm is diagnosable from the log alone — the name in the
+    fn a_phone_file_packet_needs_an_authenticated_session() {
+        // The file family is answered before the default-deny arm, which is where every other
+        // packet type checks its pairing token. A host that never paired could therefore offer
+        // bytes and have them written into the received folder.
+        assert!(!phone_file_allowed(false));
+        assert!(phone_file_allowed(true));
+        for t in [
+            "file.offer",
+            "file.chunk",
+            "file.end",
+            "file.accept",
+            "file.refuse",
+            "file.done",
+            "file.cancel",
+            "file.pull",
+        ] {
+            assert_ne!(
+                file_route(t),
+                FileRoute::No,
+                "{} is a packet the gate has to cover",
+                t
+            );
+        }
+        assert_eq!(
+            file_route("files.batch"),
+            FileRoute::No,
+            "the computer family is gated by the arm below, not here"
+        );
+    }
+
+    #[test]
+    fn a_wire_identifier_cannot_leave_the_temp_directory() {
+        // These two arrive in `files.batch`/`files.chunk` and name a temporary file. A separator,
+        // a parent segment or a drive letter must not survive into the path. A dot does not
+        // survive either: the id is not a file name, and the landed name is decided by
+        // `phone::filein::safe_name`.
+        for (raw, want) in [
+            ("../../etc/passwd", "______etc_passwd"),
+            ("C:\\Windows\\evil", "C__Windows_evil"),
+            ("batch_01", "batch_01"),
+            ("file-2_photo.jpg", "file-2_photo_jpg"),
+            ("", "x"),
+        ] {
+            let got = safe_file_token(raw);
+            assert_eq!(got, want, "{:?} → {}", raw, got);
+            assert!(
+                !got.contains('/') && !got.contains('\\') && !got.starts_with('.'),
+                "{:?} became {:?}, which is still a path",
+                raw,
+                got
+            );
+        }
+        // The path itself stays under the temp directory for every input.
+        let dir = crate::transport::transfer::default_temp_dir();
+        for raw in ["../../x", "..", "/etc/passwd", "a/../../b"] {
+            let p = transfer_part_path(raw, raw);
+            assert!(
+                p.starts_with(&dir),
+                "{:?} produced {:?}, outside {:?}",
+                raw,
+                p,
+                dir
+            );
+            assert_eq!(p.parent(), Some(dir.as_path()), "{:?} escaped a level", raw);
+        }
+    }
+
+    #[test]
+    fn a_chunk_must_fit_the_file_and_leave_no_gap() {
+        // offset, len, already written, declared total
+        assert!(chunk_fits(0, 100, 0, 100), "the first chunk");
+        assert!(chunk_fits(100, 100, 100, 200), "the next one");
+        assert!(chunk_fits(0, 100, 100, 200), "a re-send of written bytes");
+        assert!(!chunk_fits(0, 101, 0, 100), "past the declared size");
+        assert!(!chunk_fits(200, 10, 100, 400), "a gap the reader would see as zeros");
+        assert!(!chunk_fits(50, 100, 100, 400), "a range that straddles written bytes");
+        assert!(!chunk_fits(u64::MAX, 2, 0, u64::MAX), "an overflowing end");
+    }
+
+    #[test]
+    fn an_unknown_type_is_logged_by_name() {        // SC-006: a packet with no arm is diagnosable from the log alone — the name in the
         // sentence is the whole point, and a family that reached `_ =>` silently is T089.
         assert_eq!(file_route("file.whatever"), FileRoute::No);
         assert_eq!(

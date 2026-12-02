@@ -236,6 +236,9 @@
     if (v.master) {
       const d = v.def.master.disabled; // a boolean, or (s) => boolean
       v.master.disable(!!(typeof d === 'function' ? d(s) : d) || !!limited);
+      // A switch that only acts on the other device (Receive opens its screen) is not offered while
+      // nothing is paired; a preference switch stays, since it is kept for when one is.
+      if (v.chip) v.chip.hidden = !!v.def.master.needsPair && !UI.hasPair(s);
       const on = !limited && !!v.def.master.get(s);
       v.master.set(on);
       v.page.classList.toggle('off', !on);
@@ -581,19 +584,43 @@
   setInterval(() => UI.state && current && renderPage(current, UI.state), 15000);
 
   api.onState(render);
-  api.getState().then((s) => {
-    UI.state = s;
-    syncVisibility(s);
-    const saved = (s.ui && s.ui.tab) || null;
-    const phoneUp = !!(s.phone && s.phone.connected);
-    const first = routeTarget()
-      || (saved && saved !== 'phone' && views.has(saved) && !isHidden(saved) ? saved : null)
-      || (saved === 'phone' && phoneUp ? 'phone' : null)
-      || firstVisible(NavModel.entryOf('overview'))
-      || 'overview';
-    show(first, false);
-    render(s);
-  });
+  // Which page the window starts on is decided once, from the state it loads. A rejection here
+  // used to leave `current` null for the rest of the run: every section stayed hidden and the
+  // window was blank with nothing to click. Retry, then say what happened.
+  let loadTries = 0;
+  const loadFirstState = () => {
+    api.getState().then((s) => {
+      if (!UI.state) UI.state = s;
+      const state = UI.state;
+      syncVisibility(state);
+      const saved = (state.ui && state.ui.tab) || null;
+      const phoneUp = !!(state.phone && state.phone.connected);
+      const first = routeTarget()
+        || (saved && saved !== 'phone' && views.has(saved) && !isHidden(saved) ? saved : null)
+        || (saved === 'phone' && phoneUp ? 'phone' : null)
+        || firstVisible(NavModel.entryOf('overview'))
+        || 'overview';
+      show(first, false);
+      render(state);
+    }).catch((err) => {
+      loadTries += 1;
+      if (loadTries < 4) {
+        setTimeout(loadFirstState, 300 * loadTries);
+        return;
+      }
+      const host = document.getElementById('pages') || document.body;
+      if (!document.getElementById('state-error-bar')) {
+        host.prepend(el('div', { id: 'state-error-bar', class: 'port-conflict-bar' }, [
+          el('div', { class: 'port-conflict-icon' }),
+          el('div', { class: 'port-conflict-body' }, [
+            el('strong', { text: 'GlideDesk could not read its settings' }),
+            el('span', { text: String((err && err.message) || err) }),
+          ]),
+        ]));
+      }
+    });
+  };
+  loadFirstState();
 
   // Port conflict: Rust emits 'port-conflict' when TCP 47800 is already taken by another instance.
   // Show a persistent dismissible error bar at the top of the content area so the user knows why

@@ -52,6 +52,23 @@ pub fn local_user() -> String {
         .unwrap_or_default()
 }
 
+/// A login name this side is willing to put in `~/.ssh/config` and on an `ssh` command line.
+///
+/// The name is the other computer's answer over the wire, and this side writes it into a config
+/// file and passes it to `ssh` and, on Windows, to `cmd /C start`. A newline would add directives
+/// to the config (a `Host *` block with a `ProxyCommand`), a leading `-` would be read as an
+/// option, and `&` would separate commands in `cmd`. A real login name is one of these
+/// characters, so anything else is refused rather than escaped.
+pub fn valid_user(user: &str) -> bool {
+    let user = user.trim();
+    !user.is_empty()
+        && user.len() <= 32
+        && !user.starts_with('-')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
 fn ssh_keygen_bin() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -519,6 +536,11 @@ fn quote(s: &str) -> String {
 
 /// Open a terminal window on this computer running a shell on `user@host`.
 pub fn open_shell(host: &str, user: &str) -> Result<(), String> {
+    // Checked again here, not only where the name arrived: this is the function that builds an
+    // `ssh` command line, and it must never accept a name that is not a login name.
+    if !valid_user(user) {
+        return Err("The other computer answered with a login name this one cannot use.".to_string());
+    }
     let key = key_path();
     if !key.exists() {
         ensure_key()?;
@@ -601,7 +623,7 @@ pub fn open_shell(host: &str, user: &str) -> Result<(), String> {
 pub fn write_ssh_alias(host: &str, user: &str) {
     const BEGIN: &str = "# GlideDesk: the paired computer, added by the Terminal tab";
     const END: &str = "# GlideDesk: end";
-    if host.trim().is_empty() || user.trim().is_empty() {
+    if host.trim().is_empty() || !valid_user(user) {
         return;
     }
     let home = std::env::var("HOME")
@@ -830,7 +852,9 @@ pub fn open_terminal(
         .cloned()
         .ok_or_else(|| "No computer is connected.".to_string())?;
 
-    if user.trim().is_empty() {
+    // A name that is not a login name is no answer at all: it is refused here as well as in
+    // `open_shell`, so the command is never even built from it.
+    if user.trim().is_empty() || !valid_user(&user) {
         // The other computer has not answered yet; ask again rather than opening a
         // window that would only ask for a password.
         if let Some(pid) = peer.peer_id.clone() {
@@ -901,6 +925,27 @@ pub fn setup_sshd(app: AppHandle) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_login_name_is_accepted() {
+        // The name arrives from the other computer and ends up in `~/.ssh/config` and on an
+        // `ssh` command line.
+        for good in ["vasanth", "john.doe", "a_b-c", "USER1", " root "] {
+            assert!(valid_user(good), "{:?} is a login name", good);
+        }
+        for bad in [
+            "",
+            "   ",
+            "root\nProxyCommand nc evil 22",
+            "-oProxyCommand=sh",
+            "bob; rm -rf /",
+            "a b",
+            "naïve",
+            &"x".repeat(33),
+        ] {
+            assert!(!valid_user(bad), "{:?} must be refused", bad);
+        }
+    }
 
     #[test]
     fn only_plain_key_lines_are_accepted() {

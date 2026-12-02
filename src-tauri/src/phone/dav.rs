@@ -567,7 +567,9 @@ async fn serve(stream: TcpStream, inner: Arc<Inner>) -> io::Result<()> {
     // Every request and how long it took. macOS's `webdavfs` can take the best part of a minute to
     // let go of a volume, and the only way to tell "it is asking us something slow" from "it is
     // slow on its own" is to have this line for the minute it happens in (`../docs/mount.md`).
-    let said = format!("{} {}", req.method, req.target);
+    // The secret is redacted: it is the volume's only authentication, and this line is written
+    // for every request it protects.
+    let said = format!("{} {}", req.method, redact_target(&req.target));
     let res = inner.answer(req).await;
     let status = res.status;
     let out = write_response(wr, res).await;
@@ -633,6 +635,12 @@ impl Stat {
 
 impl Inner {
     fn new(volume: Arc<dyn Volume>, secret: &str, volume_name: &str) -> Self {
+        // Per mount, at random, and not named after the secret: this directory holds a person's
+        // files while a request is answered, so its name must not leak the one thing that
+        // authenticates the volume, and its mode must keep other local users out. It used to be
+        // `temp_dir()/glidedesk-dav-<secret>` with whatever the umask gave it; it is created on
+        // the first upload, so a mount that never writes leaves nothing behind.
+        let spool_root = std::env::temp_dir().join(format!("glidedesk-dav-{}", new_secret()));
         Self {
             volume,
             secret: secret.to_string(),
@@ -646,9 +654,7 @@ impl Inner {
                     at: crate::mesh::session::now_ms(),
                 },
             )])),
-            // Per mount, and named after the secret that only this mount knows: two GlideDesk
-            // windows mounting two phones cannot read each other's half-written uploads.
-            spool_root: std::env::temp_dir().join(format!("glidedesk-dav-{}", secret)),
+            spool_root,
             writing: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
@@ -818,12 +824,15 @@ impl Inner {
             };
         }
 
-        // The phone's expectation keeps both copies (`Files.kt:403`), so an overwrite is a delete
-        // and then a write. Without it a saved file twice would leave `name 2.ext` behind.
-        if existing.is_some() {
-            let action = Action::Delete {
-                parent: parent.clone(),
-                paths: vec![path.to_string()],
+        // The phone keeps both copies when a name is already there (`Files.kt:403`), so the old
+        // name must be free before the upload. It is moved aside rather than deleted: the
+        // upload can fail (the phone drops, the write times out), and deleting first made the
+        // only copy disappear with it. A failed upload puts the original back.
+        let backup = existing.as_ref().map(|_| backup_name(&name));
+        if let Some(ref backup) = backup {
+            let action = Action::Rename {
+                path: path.to_string(),
+                name: backup.clone(),
             };
             if let Err(fail) = self.volume.act(action).await {
                 drop_spool(spool).await;
@@ -833,8 +842,33 @@ impl Inner {
         let written = self.volume.upload(&parent, &name, spool.clone()).await;
         drop_spool(spool).await;
         match written {
-            Ok(()) => Response::empty(201),
-            Err(fail) => write_failed(fail),
+            Ok(()) => {
+                if let Some(backup) = backup {
+                    // The replacement is on the phone; the old copy is no longer needed.
+                    let action = Action::Delete {
+                        parent: parent.clone(),
+                        paths: vec![join(&parent, &backup)],
+                    };
+                    let _ = self.volume.act(action).await;
+                }
+                Response::empty(201)
+            }
+            Err(fail) => {
+                if let Some(backup) = backup {
+                    let action = Action::Rename {
+                        path: join(&parent, &backup),
+                        name: name.clone(),
+                    };
+                    if self.volume.act(action).await.is_err() {
+                        log::warn!(
+                            "[DAV] Could not restore {} after a failed upload; it is still at {}",
+                            path,
+                            join(&parent, &backup)
+                        );
+                    }
+                }
+                write_failed(fail)
+            }
         }
     }
 
@@ -926,6 +960,15 @@ impl Inner {
         };
         if dest.is_empty() {
             return Response::empty(400);
+        }
+        // A folder must not be copied into itself. `A -> A/B` would walk the copy it is making
+        // until the depth limit, and a move onto an ancestor (`A/B -> A`) deletes the source
+        // before the copy exists. Both are refused here, before anything is deleted or written.
+        if dest == path
+            || dest.starts_with(&format!("{}/", path))
+            || path.starts_with(&format!("{}/", dest))
+        {
+            return Response::empty(403);
         }
         let dest_name = base_of(&dest, &self.volume_name);
         if is_hidden(&dest_name) {
@@ -1138,11 +1181,25 @@ impl Inner {
         slot.lock_owned().await
     }
 
-    /// A `PUT`'s spool: a directory of its own, with the file named what the phone will see.
-    async fn spool_file(&self, name: &str) -> io::Result<PathBuf> {
+    /// A `PUT`'s spool: a directory of its own, and one fixed file name inside it.
+    ///
+    /// The name is not the phone's: `upload` is given the real name separately, so this one can
+    /// be a constant. That also keeps a peer-chosen `\` or `:` from meaning anything to this
+    /// computer's filesystem.
+    async fn spool_file(&self, _name: &str) -> io::Result<PathBuf> {
         let dir = self.spool_root.join(new_secret());
         tokio::fs::create_dir_all(&dir).await?;
-        Ok(dir.join(name))
+        // A person's files wait here while a request is answered. The root is created by the
+        // first upload rather than at mount, so it is made private now — `create_dir_all` used
+        // the umask — as is the directory that holds this one upload.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            let _ = std::fs::set_permissions(&self.spool_root, private.clone());
+            let _ = std::fs::set_permissions(&dir, private);
+        }
+        Ok(dir.join("body"))
     }
 
     /// A spool holding bytes already in memory (a sidecar being moved onto the phone).
@@ -1749,6 +1806,16 @@ fn base_of<'a>(path: &'a str, at_root: &'a str) -> String {
     }
 }
 
+/// The name a phone file is parked under while its replacement is uploaded.
+///
+/// Same folder, because the phone's rename is its only move. The suffix says what it is, so a
+/// leftover from a crash is recognisable rather than mysterious, and the base is shortened so a
+/// long name plus the suffix still fits the phone's limit.
+fn backup_name(name: &str) -> String {
+    let base: String = name.chars().take(180).collect();
+    format!("{}.glidedesk-tmp", base)
+}
+
 /// The volume's name as the file manager shows it: printable, URL-safe characters only, one space
 /// between words, at most 60. The reference's rule, with an explicit fallback for an empty name.
 fn sanitise_volume(name: &str) -> String {
@@ -1785,6 +1852,17 @@ fn new_secret() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// A request target with the mount secret replaced.
+///
+/// The first path segment of every request is the secret; the rest names a phone path. The log
+/// keeps the rest — that is what diagnoses a request — and never the part that authenticates it.
+fn redact_target(target: &str) -> String {
+    match target.trim_start_matches('/').split_once('/') {
+        Some((_, rest)) => format!("/<secret>/{}", rest),
+        None => "/<secret>".to_string(),
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1977,7 +2055,7 @@ impl Conn {
             return Ok(n);
         }
         let mut chunk = [0u8; 16 * 1024];
-        let n = match tokio::time::timeout(IO_TIMEOUT, self.rd.read(&mut chunk)).await {
+        let got = match tokio::time::timeout(IO_TIMEOUT, self.rd.read(&mut chunk)).await {
             Ok(r) => r?,
             Err(_) => {
                 return Err(io::Error::new(
@@ -1986,11 +2064,15 @@ impl Conn {
                 ))
             }
         };
-        let n = n.min(buf.len());
+        // `buf.len()` is how much the caller wants, not how much the socket gave us. This used
+        // to clamp the read count and then keep `chunk[n..]` — the rest of the 16 KiB array, not
+        // the rest of the read — so every short read injected zeros into the stream: chunked
+        // uploads failed at the next size line, and fixed-length ones saved the padding.
+        let n = got.min(buf.len());
         buf[..n].copy_from_slice(&chunk[..n]);
         // Anything the read brought beyond `buf` stays buffered for the next call.
-        if n < chunk.len() {
-            self.buf.extend_from_slice(&chunk[n..]);
+        if n < got {
+            self.buf.extend_from_slice(&chunk[n..got]);
         }
         Ok(n)
     }
@@ -2404,27 +2486,37 @@ async fn write_response(mut wr: OwnedWriteHalf, res: Response) -> io::Result<()>
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         len
     ));
-    wr.write_all(head.as_bytes()).await?;
-    match &res.payload {
-        Payload::Empty => {}
-        Payload::Bytes(body) => wr.write_all(body).await?,
-        Payload::File { path, offset, len } => {
-            // The headers are already out, so a spool that vanished mid-answer can only cut the
-            // body short — it cannot be turned into another status. The spool was complete and
-            // verified a moment ago, and nothing else deletes it.
-            let mut file = tokio::fs::File::open(path).await?;
-            if *offset > 0 {
-                file.seek(SeekFrom::Start(*offset)).await?;
+    // The spool belongs to this answer whether or not the client stays to read it. Each `?`
+    // below returns early, and a cancelled download used to leave the whole file in temp because
+    // the cleanup was after the last one.
+    let spool = match &res.payload {
+        Payload::File { path, .. } => Some(path.clone()),
+        _ => None,
+    };
+    let sent = async {
+        wr.write_all(head.as_bytes()).await?;
+        match &res.payload {
+            Payload::Empty => {}
+            Payload::Bytes(body) => wr.write_all(body).await?,
+            Payload::File { path, offset, len } => {
+                // The headers are already out, so a spool that vanished mid-answer can only cut
+                // the body short — it cannot be turned into another status. The spool was
+                // complete and verified a moment ago, and nothing else deletes it.
+                let mut file = tokio::fs::File::open(path).await?;
+                if *offset > 0 {
+                    file.seek(SeekFrom::Start(*offset)).await?;
+                }
+                let mut body = file.take(*len);
+                tokio::io::copy(&mut body, &mut wr).await?;
             }
-            let mut body = file.take(*len);
-            tokio::io::copy(&mut body, &mut wr).await?;
         }
+        wr.flush().await
     }
-    wr.flush().await?;
-    if let Payload::File { path, .. } = &res.payload {
-        drop_spool(path.clone()).await;
+    .await;
+    if let Some(path) = spool {
+        drop_spool(path).await;
     }
-    Ok(())
+    sent
 }
 
 fn reason(status: u16) -> &'static str {
@@ -3201,16 +3293,85 @@ mod tests {
         )
         .await;
         assert_eq!(res.status, 201);
-        // The phone keeps both copies of a name it is offered (`Files.kt:403`), so a save over a
-        // file deletes the old one first: without this the drive fills with "holiday 2.txt".
+        // The phone keeps both copies of a name it is offered (`Files.kt:403`), so the old file
+        // is moved aside before the new one arrives: without this the drive fills with
+        // "holiday 2.txt". It is renamed rather than deleted, so a write that fails cannot take
+        // the only copy with it; once the new one lands the parked copy goes.
         assert_eq!(
             *fake.acts.lock(),
-            vec![Action::Delete {
-                parent: "DCIM".to_string(),
-                paths: vec!["DCIM/holiday.txt".to_string()],
-            }],
-            "the file being replaced was removed first"
+            vec![
+                Action::Rename {
+                    path: "DCIM/holiday.txt".to_string(),
+                    name: "holiday.txt.glidedesk-tmp".to_string(),
+                },
+                Action::Delete {
+                    parent: "DCIM".to_string(),
+                    paths: vec!["DCIM/holiday.txt.glidedesk-tmp".to_string()],
+                },
+            ],
+            "the old file was parked, then removed once the new one landed"
         );
+        // The name the phone sees is the one that was asked for, never the temporary.
+        let uploads = fake.uploads.lock().clone();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].name, "holiday.txt");
+        assert_eq!(uploads[0].data, b"a longer body");
+        // And the phone's storage holds one entry under the real name afterwards.
+        assert!(
+            fake.entries
+                .lock()
+                .get("DCIM")
+                .map(|list| list.iter().filter(|e| e.name.starts_with("holiday"))
+                    .all(|e| e.name == "holiday.txt"))
+                .unwrap_or(false),
+            "no temporary is left on the phone"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_put_over_a_file_keeps_the_original() {
+        // Deleting first made a dropped connection destroy the only copy: the old file now waits
+        // under a temporary name and is renamed back when the upload fails.
+        let mut fake = Fake::new()
+            .with("", vec![entry("DCIM", true, 0)])
+            .with("DCIM", vec![entry("holiday.txt", false, 3)]);
+        Arc::get_mut(&mut fake).unwrap().upload_fail = Some(Fail::Timeout("no answer".to_string()));
+        let inner = server(fake.clone());
+        let res = ask(
+            &inner,
+            "PUT",
+            "/s3cret/Phone/DCIM/holiday.txt",
+            &[],
+            b"a longer body".to_vec(),
+        )
+        .await;
+        assert_eq!(res.status, 504, "the failure is reported to the client");
+        assert!(
+            fake.uploads.lock().is_empty(),
+            "nothing was written under the real name"
+        );
+        assert_eq!(
+            *fake.acts.lock(),
+            vec![
+                Action::Rename {
+                    path: "DCIM/holiday.txt".to_string(),
+                    name: "holiday.txt.glidedesk-tmp".to_string(),
+                },
+                Action::Rename {
+                    path: "DCIM/holiday.txt.glidedesk-tmp".to_string(),
+                    name: "holiday.txt".to_string(),
+                },
+            ],
+            "the parked file was renamed back"
+        );
+        // The person's file is there again, under its own name.
+        let names: Vec<String> = fake
+            .entries
+            .lock()
+            .get("DCIM")
+            .map(|list| list.iter().map(|e| e.name.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(names, vec!["holiday.txt".to_string()]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3478,6 +3639,112 @@ mod tests {
             vec!["start:x.txt", "end:x.txt", "start:x.txt", "end:x.txt"],
             "two saves of one path are one after the other, never interleaved (FR-017)"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_folder_cannot_be_moved_or_copied_into_itself() {
+        // `A -> A/B` copies the copy it is making until the depth limit, and `A/B -> A` is a move
+        // that removes the source before the destination exists. Both are refused before anything
+        // is read, written or deleted, and the same for a destination that is the source itself.
+        let fake = Fake::new()
+            .with("", vec![entry("DCIM", true, 0)])
+            .with("DCIM", vec![entry("sub", true, 0)])
+            .with("DCIM/sub", Vec::new());
+        let inner = server(fake.clone());
+        for (method, from, to) in [
+            ("MOVE", "/s3cret/Phone/DCIM", "/s3cret/Phone/DCIM"),
+            ("MOVE", "/s3cret/Phone/DCIM", "/s3cret/Phone/DCIM/sub"),
+            ("COPY", "/s3cret/Phone/DCIM", "/s3cret/Phone/DCIM/sub/deeper"),
+            ("MOVE", "/s3cret/Phone/DCIM/sub", "/s3cret/Phone/DCIM"),
+            ("COPY", "/s3cret/Phone/DCIM/sub", "/s3cret/Phone/DCIM"),
+        ] {
+            let res = ask(&inner, method, from, &[("Destination", to)], Vec::new()).await;
+            assert_eq!(
+                res.status, 403,
+                "{} {} → {} must be refused, got {}",
+                method, from, to, res.status
+            );
+        }
+        assert!(
+            fake.acts.lock().is_empty(),
+            "nothing was deleted or renamed: {:?}",
+            *fake.acts.lock()
+        );
+        assert!(
+            fake.uploads.lock().is_empty(),
+            "and nothing was written: {:?}",
+            *fake.uploads.lock()
+        );
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            0,
+            "the source was never even read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_sent_in_short_reads_arrives_whole() {
+        // The bug this covers: `Conn::read_some` kept `chunk[n..]` — the rest of its 16 KiB array
+        // rather than the rest of the read — so every short read pushed zeros into the buffered
+        // stream. A chunked upload then failed at the next size line, and a fixed-length one
+        // saved the padding. Nothing reached this path before: `Body::memory` does not read a
+        // socket, so the whole suite ran on the input that never had the bug.
+        let fake = Fake::new()
+            .with("", vec![entry("DCIM", true, 0)])
+            .with("DCIM", Vec::new());
+        let server = DavServer::start(fake.clone(), "Phone").await.expect("bound");
+        let payload: String = (0..300)
+            .map(|i| format!("line {:03}\n", i))
+            .collect::<String>();
+
+        // Two chunks, and every piece written on its own so the reads are short.
+        let (first, second) = payload.split_at(payload.len() / 2);
+        let pieces = [
+            format!(
+                "PUT {}/DCIM/short-reads.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                server.root_path()
+            ),
+            format!("{:x}\r\n", first.len()),
+            first.to_string(),
+            "\r\n".to_string(),
+            format!("{:x}\r\n", second.len()),
+            second.to_string(),
+            "\r\n0\r\n\r\n".to_string(),
+        ];
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .expect("connect to the listener");
+        for piece in pieces {
+            stream
+                .write_all(piece.as_bytes())
+                .await
+                .expect("send a piece of the request");
+            stream.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .await
+            .expect("read the answer");
+        let answer = String::from_utf8_lossy(&answer).to_string();
+        assert!(
+            answer.starts_with("HTTP/1.1 201"),
+            "the upload is accepted: {}",
+            answer
+        );
+
+        let uploads = fake.uploads.lock().clone();
+        assert_eq!(uploads.len(), 1, "one file was written: {:?}", uploads);
+        assert_eq!(uploads[0].name, "short-reads.txt");
+        assert_eq!(
+            uploads[0].data,
+            payload.as_bytes(),
+            "byte-exact: {} bytes sent, {} saved",
+            payload.len(),
+            uploads[0].data.len()
+        );
+        server.stop().await;
     }
 
     async fn http(port: u16, request: &str) -> String {

@@ -101,6 +101,8 @@ impl ActivePhoneSession {
                 match parse_stream_header(&header_buf) {
                     StreamHeader::Resolution { width, height } => {
                         log::info!("[Scrcpy] Device stream resolution: {}x{}", width, height);
+                        // Kept, not only logged: the first showing already has the phone's shape (FR-006).
+                        crate::projection::set_stream(&app, crate::projection::Kind::Phone, width, height);
                     }
                     StreamHeader::Frame { pts, size } => {
                         if size > 0 && size < 10_000_000 {

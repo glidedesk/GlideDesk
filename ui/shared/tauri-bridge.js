@@ -290,6 +290,7 @@
     getParkedWindows: () => invoke('get_parked_windows'),
     showProjectionWindow: (id, title, width, height) => invoke('show_projection_window', { id, title, width, height }),
     hideProjectionWindow: () => invoke('hide_projection_window'),
+    projectionFrameSize: (width, height, source) => invoke('projection_frame_size', { width: width, height: height, source: source || null }),
     setProjectionFullscreen: (on) => invoke('set_projection_fullscreen', { on: !!on }),
     startAudioCapture: () => invoke('start_audio_capture'),
     stopAudioCapture: () => invoke('stop_audio_capture'),

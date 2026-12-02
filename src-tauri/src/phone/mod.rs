@@ -262,9 +262,7 @@ pub fn phone_screen(
     log::info!("[PhoneADB] Setting phone screen mirroring visibility: {}", show);
     if let Some(win) = app.get_webview_window("projection") {
         if show {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+            crate::projection::show(&app, crate::projection::Kind::Phone);
         } else {
             let _ = win.hide();
         }
