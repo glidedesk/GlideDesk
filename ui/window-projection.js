@@ -19,6 +19,7 @@
   let lastX = 0;
   let lastY = 0;
   let isFocused = false;
+  let currentSource = '';
 
   function updateProjection(data) {
     if (!data) return;
@@ -162,6 +163,7 @@
   });
 
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (!isFocused || !window.glidedesk || !window.glidedesk.sendWireMessage) return;
     window.glidedesk.sendWireMessage({
       t: 'k.kd',
@@ -170,12 +172,42 @@
   });
 
   window.addEventListener('keyup', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (!isFocused || !window.glidedesk || !window.glidedesk.sendWireMessage) return;
     window.glidedesk.sendWireMessage({
       t: 'k.ku',
       vk: e.keyCode,
     }).catch(() => {});
   });
+
+  // Offscreen IME composition sink so Korean/Chinese/Japanese IME text commits cleanly to phone windows (#447).
+  const ime = document.createElement('textarea');
+  ime.setAttribute('aria-hidden', 'true');
+  ime.tabIndex = -1;
+  ime.style.cssText = 'position:fixed;left:-1000px;top:0;width:10px;height:10px;opacity:0;pointer-events:none';
+  document.body.appendChild(ime);
+  const forwardPhoneText = (text) => {
+    if (currentSource === 'phone' && text && window.glidedesk && window.glidedesk.phoneInjectText) {
+      window.glidedesk.phoneInjectText(String(text).slice(0, 1000)).catch(() => {});
+    }
+  };
+  ime.addEventListener('compositionend', (e) => {
+    forwardPhoneText(e.data);
+    setTimeout(() => { ime.value = ''; }, 0);
+  });
+  ime.addEventListener('beforeinput', (e) => {
+    if (currentSource !== 'phone' || e.inputType === 'insertCompositionText') return;
+    e.preventDefault();
+    if (e.inputType === 'insertText') {
+      forwardPhoneText(e.data);
+    } else if ((e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') && window.glidedesk && window.glidedesk.sendWireMessage) {
+      window.glidedesk.sendWireMessage({ t: 'k.kd', vk: 13 }).catch(() => {});
+      window.glidedesk.sendWireMessage({ t: 'k.ku', vk: 13 }).catch(() => {});
+    }
+  });
+  const imeFocus = () => { if (currentSource === 'phone' && document.activeElement !== ime) ime.focus({ preventScroll: true }); };
+  window.addEventListener('focus', imeFocus);
+  document.addEventListener('pointerup', () => setTimeout(imeFocus, 0));
 
   // URL query fallback initialization
   const params = new URLSearchParams(window.location.search);
@@ -227,6 +259,7 @@
             canvas.width = img.width;
             canvas.height = img.height;
           }
+          currentSource = payload.source === 'phone' ? 'phone' : 'computer';
           reportSize(img.width, img.height, payload.source);
           if (ctx) ctx.drawImage(img, 0, 0);
           if (overlay) overlay.classList.add('hidden');

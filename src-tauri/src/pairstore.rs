@@ -387,6 +387,12 @@ pub struct KvmFile {
     #[serde(rename = "lockScreen")]
     pub lock_screen: bool,
     pub ble: bool,
+    #[serde(rename = "portalsOn")]
+    pub portals_on: bool,
+    #[serde(rename = "portalKeys")]
+    pub portal_keys: String,
+    #[serde(rename = "portalsByPeer")]
+    pub portals_by_peer: std::collections::HashMap<String, Vec<crate::portals::PortalRule>>,
 }
 
 impl Default for KvmFile {
@@ -413,6 +419,9 @@ impl KvmFile {
             hotkey_switch: kvm.hotkey_switch,
             lock_screen: kvm.lock_screen,
             ble: kvm.ble,
+            portals_on: kvm.portals_on,
+            portal_keys: kvm.portal_keys.clone(),
+            portals_by_peer: kvm.portals_by_peer.clone(),
         }
     }
 
@@ -431,6 +440,11 @@ impl KvmFile {
         kvm.hotkey_switch = self.hotkey_switch;
         kvm.lock_screen = self.lock_screen;
         kvm.ble = self.ble;
+        kvm.portals_on = self.portals_on;
+        if matches!(self.portal_keys.as_str(), "there" | "back" | "both") {
+            kvm.portal_keys = self.portal_keys.clone();
+        }
+        kvm.portals_by_peer = self.portals_by_peer.clone();
     }
 }
 

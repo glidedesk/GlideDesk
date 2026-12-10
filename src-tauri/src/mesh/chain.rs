@@ -145,6 +145,20 @@ pub fn place(screen: (f64, f64), side: &str, frac: f64) {
     *TRACKER.lock() = Some(t);
 }
 
+/// Begin tracking at an explicit `(x, y)` inside the virtual desktop `(0..w, 0..h)`.
+pub fn place_at(screen: (f64, f64), x: f64, y: f64) {
+    let mut t = Tracker::default();
+    t.place(screen.0, screen.1, "", 0.5);
+    t.x = x.clamp(0.0, t.w);
+    t.y = y.clamp(0.0, t.h);
+    *TRACKER.lock() = Some(t);
+}
+
+/// Current tracked position `(x, y, w, h)` if active.
+pub fn current_position() -> Option<(f64, f64, f64, f64)> {
+    TRACKER.lock().map(|t| t.position())
+}
+
 /// Stop tracking: the pointer is not on this screen any more, or not being moved by anyone else.
 pub fn reset() {
     *TRACKER.lock() = None;

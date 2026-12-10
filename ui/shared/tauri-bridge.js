@@ -355,6 +355,7 @@
       const pkg = typeof arg === 'object' && arg ? (arg.id || arg.name || '') : String(arg || '');
       return invoke('phone_open_app', { pkg });
     },
+    phoneInjectText: (text) => invoke('phone_inject_text', { text: String(text || '').slice(0, 1000) }),
     phoneUnmount: () => invoke('phone_unmount'),
     pinApp: (name) => invoke('pin_app', { name: String(name || '') }),
     remoteScreen: (o) => invoke('remote_screen', {
@@ -368,6 +369,10 @@
     setPcScreen: (partial) => invoke('set_pc_screen', { mode: partial && typeof partial === 'object' ? partial : String(partial || '') }),
     setPhone: (partial) => invoke('set_phone', { partial: partial || {} }),
     setPhoneRemote: (on) => invoke('set_phone_remote', { on: !!on }),
+    setPortals: (opts) => invoke('set_portals', {
+      peer: String((opts && opts.peer) || ''),
+      rules: Array.isArray(opts && opts.rules) ? opts.rules : [],
+    }),
     setRemote: (partial) => invoke('set_remote', { partial: partial || {} }),
     setStartup: (on) => invoke('set_startup', { on: !!on }),
     setWake: (on, iface) => invoke('set_wake', { on: !!on, iface: iface || null }),

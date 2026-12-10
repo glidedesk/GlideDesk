@@ -179,6 +179,9 @@ object Ico {
     val camera = lineIcon("camera", "M2.5 6h10v8h-10z M12.5 8.5l5-2.5v8l-5-2.5")
     val photo = lineIcon("photo", "M3 4.5h14v11H3z M3 13l4-4 3.5 3.5 2-2L17 14.5 M12.5 7.5h.1")
     val folder = lineIcon("folder", "M2.5 5h5.5l1.5 2h8v9.5h-15z")
+    val shield = lineIcon("shield", "M10 2.5 4 5v4.5c0 4 2.6 6.8 6 8 3.4-1.2 6-4 6-8V5z")
+    val left = lineIcon("left", "M12.5 4.5 7 10l5.5 5.5")
+    val right = lineIcon("right", "M7.5 4.5 13 10l-5.5 5.5")
 }
 
 // A sidebar tile: the icon in white on its section's gradient (the Mac's `.tile`).

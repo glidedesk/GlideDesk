@@ -3,7 +3,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>Remote</title>
   <link rel="stylesheet" href="remote.css">
 </head>
@@ -19,16 +19,16 @@
 
   <!-- Touchpad and keyboard -->
   <section id="pad-view" class="pad-only">
-    <div id="keys"></div>
+    <div id="keys" dir="ltr"></div>
     <div id="pad"><span>Slide to move · tap to click · hold to right click<br>two fingers to scroll · two-finger tap to right click</span></div>
-    <div id="clicks">
+    <div id="clicks" dir="ltr">
       <button id="b-left">Left click</button>
       <button id="b-right">Right click</button>
     </div>
   </section>
 
   <!-- Gamepad: each button presses the key set for it (Keys), or is a real controller's -->
-  <section id="game" class="game-only">
+  <section id="game" class="game-only" dir="ltr">
     <button class="g shoulder trigger" id="g-lt" data-id="lt">LT</button>
     <button class="g shoulder bumper" id="g-lb" data-id="lb">LB</button>
     <button class="g shoulder bumper" id="g-rb" data-id="rb">RB</button>

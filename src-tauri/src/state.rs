@@ -117,16 +117,34 @@ impl Default for KeysState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_portal_keys() -> String {
+    "there".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorPortalsState {
     #[serde(default)]
     pub supported: bool,
     #[serde(default)]
     pub on: bool,
+    #[serde(default = "default_portal_keys")]
+    pub keys: String,
     #[serde(default)]
-    pub mine: Vec<serde_json::Value>,
+    pub mine: Vec<crate::portals::Display>,
     #[serde(default)]
-    pub peers: Vec<serde_json::Value>,
+    pub peers: Vec<crate::portals::PortalPeerView>,
+}
+
+impl Default for CursorPortalsState {
+    fn default() -> Self {
+        Self {
+            supported: true,
+            on: false,
+            keys: default_portal_keys(),
+            mine: Vec::new(),
+            peers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +223,10 @@ pub struct KvmSettings {
     pub resistance_ms: u32,
     #[serde(rename = "portalsOn", default)]
     pub portals_on: bool,
+    #[serde(rename = "portalKeys", default = "default_portal_keys")]
+    pub portal_keys: String,
+    #[serde(rename = "portalsByPeer", default)]
+    pub portals_by_peer: std::collections::HashMap<String, Vec<crate::portals::PortalRule>>,
 }
 
 impl Default for KvmSettings {
@@ -229,6 +251,8 @@ impl Default for KvmSettings {
             ble: true,
             resistance_ms: 0,
             portals_on: false,
+            portal_keys: default_portal_keys(),
+            portals_by_peer: std::collections::HashMap::new(),
         }
     }
 }
@@ -1915,6 +1939,8 @@ pub struct FullState {
     pub now_playing: Option<NowPlayingState>,
     #[serde(rename = "peerFingerprints", default)]
     pub peer_fingerprints: std::collections::HashMap<String, String>,
+    #[serde(skip)]
+    pub peer_displays: std::collections::HashMap<String, Vec<crate::portals::Display>>,
     #[serde(default)]
     pub hub: PhoneHubState,
     #[serde(default)]
@@ -2093,6 +2119,7 @@ impl AppState {
             rezume_shelf: RezumeState::default(),
             now_playing: None,
             peer_fingerprints: std::collections::HashMap::new(),
+            peer_displays: std::collections::HashMap::new(),
             startup: crate::parity::is_startup_enabled(),
         };
 
@@ -2230,11 +2257,207 @@ impl AppState {
         // why it is derived here. (Every session this build makes is TCP on 47800, so it reads
         // false today; the rule is the ported one, so a BLE link would start working.)
         snap.kvm_state.paused = !snap.kvm.ble && snap.net.transport == "ble";
+        snap.kvm_state.portals = build_portals_view(&snap);
         // The phone's transfers are the same three rows, when the phone is the newest thing
         // happening (`../specs/003-mount-without-adb/plan.md` § state.rs). The pipelines own the
         // numbers; this only puts them where both Files pages already look.
         snap.files = present_phone_files(snap.files, &self.phone_transfers.read());
         snap
+    }
+
+    pub fn set_local_displays(&self, displays: Vec<crate::portals::Display>) {
+        let mut s = self.inner.write();
+        s.displays = displays
+            .into_iter()
+            .map(|d| MonitorInfo {
+                id: d.id,
+                name: d.name,
+                x: d.x.round() as i32,
+                y: d.y.round() as i32,
+                width: d.w.max(0.0).round() as u32,
+                height: d.h.max(0.0).round() as u32,
+                scale_factor: d.scale,
+                is_primary: d.primary,
+            })
+            .collect();
+    }
+
+    pub fn local_displays(&self) -> Vec<crate::portals::Display> {
+        let s = self.inner.read();
+        monitors_to_displays(&s.displays)
+    }
+
+    pub fn set_peer_displays(&self, peer_id: &str, displays: Vec<crate::portals::Display>) {
+        let mut s = self.inner.write();
+        s.peer_displays.insert(peer_id.to_string(), displays);
+        if let Some(first) = s
+            .peer_displays
+            .get(peer_id)
+            .and_then(|list| {
+                let mut x0 = f64::INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                for d in list {
+                    x0 = x0.min(d.x);
+                    y0 = y0.min(d.y);
+                    x1 = x1.max(d.x + d.w);
+                    y1 = y1.max(d.y + d.h);
+                }
+                if x1 > x0 && y1 > y0 {
+                    Some((x1 - x0, y1 - y0))
+                } else {
+                    None
+                }
+            })
+        {
+            s.kvm.peer_screen = Some(first);
+        }
+    }
+
+    pub fn peer_displays(&self, peer_id: &str) -> Vec<crate::portals::Display> {
+        let s = self.inner.read();
+        peer_displays_for(&s, peer_id)
+    }
+
+    pub fn set_portals(
+        &self,
+        peer_id: &str,
+        rules: Vec<crate::portals::PortalRule>,
+    ) -> Result<(), String> {
+        let mut s = self.inner.write();
+        if s.input != "home" {
+            return Err("Bring the pointer back to this computer to change portals.".to_string());
+        }
+        let local = peer_id == crate::portals::LOCAL_PEER;
+        if !local && !s.clients.iter().any(|c| c.id == peer_id && !is_phone_os(&c.os)) {
+            return Err(format!("Unknown or disconnected peer '{}'", peer_id));
+        }
+        let mine = monitors_to_displays(&s.displays);
+        let theirs = if local {
+            mine.clone()
+        } else {
+            peer_displays_for(&s, peer_id)
+        };
+        let previous = s
+            .kvm
+            .portals_by_peer
+            .get(peer_id)
+            .and_then(|v| crate::portals::normalize_rules(v, local))
+            .unwrap_or_default();
+        let reserved: Vec<crate::portals::PortalEndpoint> = if local {
+            remote_portal_sources(&s.kvm.portals_by_peer)
+        } else {
+            s.kvm
+                .portals_by_peer
+                .get(crate::portals::LOCAL_PEER)
+                .and_then(|v| crate::portals::normalize_rules(v, true))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.source)
+                .collect()
+        };
+        let normalized = crate::portals::validate_set_portals(
+            &rules,
+            local,
+            &mine,
+            &theirs,
+            &previous,
+            &reserved,
+        )
+        .ok_or_else(|| "Invalid or overlapping portal rules".to_string())?;
+        s.kvm
+            .portals_by_peer
+            .insert(peer_id.to_string(), normalized);
+        crate::pairstore::save_kvm(&s.kvm);
+        Ok(())
+    }
+
+    /// Active local portals (`peer == "self"`), usable on `mine`, respecting `portalsOn`.
+    pub fn active_local_portals(&self) -> Vec<crate::portals::PortalRule> {
+        let s = self.inner.read();
+        if !s.kvm.portals_on || !s.kvm.mouse || !s.kvm.linked || s.kvm.locked || s.input != "home"
+        {
+            return Vec::new();
+        }
+        let mine = monitors_to_displays(&s.displays);
+        s.kvm
+            .portals_by_peer
+            .get(crate::portals::LOCAL_PEER)
+            .and_then(|v| crate::portals::normalize_rules(v, true))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| crate::portals::usable_local(&mine, r))
+            .collect()
+    }
+
+    /// Active remote portals with their peer id, respecting `portalKeys` (`"back"` strips keys on exposed edges).
+    pub fn active_remote_portals(&self) -> Vec<(String, crate::portals::PortalRule)> {
+        let s = self.inner.read();
+        if !s.kvm.portals_on || !s.kvm.mouse || !s.kvm.linked || !s.kvm.drive_other || s.kvm.locked
+        {
+            return Vec::new();
+        }
+        let mine = monitors_to_displays(&s.displays);
+        let mut out = Vec::new();
+        let mut used_sources: Vec<crate::portals::PortalEndpoint> = Vec::new();
+        for c in &s.clients {
+            if is_phone_os(&c.os) {
+                continue;
+            }
+            let theirs = peer_displays_for(&s, &c.id);
+            let rules = s
+                .kvm
+                .portals_by_peer
+                .get(&c.id)
+                .and_then(|v| crate::portals::normalize_rules(v, false))
+                .unwrap_or_default();
+            for rule in rules {
+                let eff = crate::portals::effective_portal_rule(
+                    &rule,
+                    &s.kvm.portal_keys,
+                    false,
+                    &mine,
+                );
+                if !crate::portals::usable_source(&mine, &eff)
+                    || !crate::portals::usable_target(&theirs, &eff.target)
+                {
+                    continue;
+                }
+                if used_sources
+                    .iter()
+                    .any(|u| crate::portals::overlaps(u, &eff.source))
+                {
+                    continue;
+                }
+                used_sources.push(eff.source.clone());
+                out.push((c.id.clone(), eff));
+            }
+        }
+        out
+    }
+
+    /// Return portals to advertise to `peer_id` in `kvm.take` (`portal.returns` / `portalReturns`).
+    pub fn portal_exits_for(&self, peer_id: &str) -> Vec<crate::portals::PortalExit> {
+        let s = self.inner.read();
+        if !s.kvm.portals_on {
+            return Vec::new();
+        }
+        let back = s.kvm.portal_keys == "back" || s.kvm.portal_keys == "both";
+        let theirs = peer_displays_for(&s, peer_id);
+        s.kvm
+            .portals_by_peer
+            .get(peer_id)
+            .and_then(|v| crate::portals::normalize_rules(v, false))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| crate::portals::usable_target(&theirs, &r.target))
+            .map(|r| crate::portals::PortalExit {
+                id: r.id,
+                target: r.target,
+                modifiers: if back { r.modifiers } else { Vec::new() },
+            })
+            .collect()
     }
 
     pub fn update_found_peer(&self, peer: PeerInfo) -> bool {
@@ -3335,6 +3558,143 @@ pub fn whoami_host() -> String {
                 "Linux-PC".to_string()
             }
         })
+}
+
+fn is_phone_os(os: &str) -> bool {
+    os.eq_ignore_ascii_case("android") || os.eq_ignore_ascii_case("ios")
+}
+
+fn local_os_code() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(target_os = "windows") {
+        "win"
+    } else {
+        "linux"
+    }
+}
+
+fn monitors_to_displays(monitors: &[MonitorInfo]) -> Vec<crate::portals::Display> {
+    monitors
+        .iter()
+        .map(|m| crate::portals::Display {
+            id: m.id.clone(),
+            x: m.x as f64,
+            y: m.y as f64,
+            w: m.width as f64,
+            h: m.height as f64,
+            scale: if m.scale_factor > 0.0 {
+                m.scale_factor
+            } else {
+                1.0
+            },
+            primary: m.is_primary,
+            name: m.name.clone(),
+        })
+        .collect()
+}
+
+fn peer_displays_for(s: &FullState, peer_id: &str) -> Vec<crate::portals::Display> {
+    if let Some(d) = s.peer_displays.get(peer_id) {
+        if !d.is_empty() {
+            return d.clone();
+        }
+    }
+    if let Some((pw, ph)) = s.kvm.peer_screen {
+        if pw >= 4.0 && ph >= 4.0 {
+            return vec![crate::portals::Display {
+                id: "1".to_string(),
+                x: 0.0,
+                y: 0.0,
+                w: pw,
+                h: ph,
+                scale: 1.0,
+                primary: true,
+                name: "Display 1".to_string(),
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn remote_portal_sources(
+    by_peer: &std::collections::HashMap<String, Vec<crate::portals::PortalRule>>,
+) -> Vec<crate::portals::PortalEndpoint> {
+    by_peer
+        .iter()
+        .filter(|(id, _)| id.as_str() != crate::portals::LOCAL_PEER)
+        .flat_map(|(_, rules)| {
+            crate::portals::normalize_rules(rules, false)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.source)
+        })
+        .collect()
+}
+
+fn build_portals_view(s: &FullState) -> CursorPortalsState {
+    let mine = monitors_to_displays(&s.displays);
+    let mut peers: Vec<crate::portals::PortalPeerView> = s
+        .clients
+        .iter()
+        .filter(|c| !is_phone_os(&c.os))
+        .map(|c| {
+            let rules = s
+                .kvm
+                .portals_by_peer
+                .get(&c.id)
+                .and_then(|v| crate::portals::normalize_rules(v, false))
+                .unwrap_or_default();
+            crate::portals::PortalPeerView {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                os: c.os.clone(),
+                local: None,
+                displays: peer_displays_for(s, &c.id),
+                rules,
+                reserved_sources: None,
+            }
+        })
+        .collect();
+
+    let local_rules = s
+        .kvm
+        .portals_by_peer
+        .get(crate::portals::LOCAL_PEER)
+        .and_then(|v| crate::portals::normalize_rules(v, true))
+        .unwrap_or_default();
+    if mine.len() >= 2 || !local_rules.is_empty() {
+        let self_name = if cfg!(target_os = "macos") {
+            "This Mac"
+        } else if cfg!(target_os = "windows") {
+            "This PC"
+        } else {
+            "This computer"
+        };
+        peers.push(crate::portals::PortalPeerView {
+            id: crate::portals::LOCAL_PEER.to_string(),
+            name: self_name.to_string(),
+            os: local_os_code().to_string(),
+            local: Some(true),
+            displays: mine.clone(),
+            rules: local_rules,
+            reserved_sources: Some(remote_portal_sources(&s.kvm.portals_by_peer)),
+        });
+    }
+
+    let keys = if matches!(s.kvm.portal_keys.as_str(), "there" | "back" | "both") {
+        s.kvm.portal_keys.clone()
+    } else {
+        "there".to_string()
+    };
+
+    CursorPortalsState {
+        supported: true,
+        on: s.kvm.portals_on,
+        keys,
+        mine,
+        peers,
+    }
 }
 
 #[cfg(test)]
@@ -4912,8 +5272,8 @@ mod tests {
             "notifs.apps", "notifs.hideText", "notifs.historyIcons", "notifs.readable",
             "notifs.sent", "notifs.shown",
             "keys.swapCtrlCmd",
-            "kvm.ble", "kvm.resistanceMs",
-            "kvmState.lockError",
+            "kvm.ble", "kvm.resistanceMs", "kvm.portalsOn", "kvm.portalKeys",
+            "kvmState.lockError", "kvmState.portals.supported", "kvmState.portals.keys",
             "wake.on", "wake.checked", "wake.busy", "wake.error",
             "firewall.message", "firewall.error",
             "pcScreen.vdd.checked", "pcScreen.vdd.busy", "pcScreen.vdd.message",
@@ -4941,5 +5301,124 @@ mod tests {
         ];
         let missing: Vec<&str> = paths.into_iter().filter(|p| !has(&json, p)).collect();
         assert!(missing.is_empty(), "state is missing UI fields: {:?}", missing);
+    }
+
+    #[test]
+    fn portals_snapshot_derives_local_and_remote_views_and_enforces_reserved_sources() {
+        let a = AppState::new();
+        a.set_local_displays(vec![
+            crate::portals::Display {
+                id: "d1".to_string(),
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+                scale: 1.0,
+                primary: true,
+                name: "Left".to_string(),
+            },
+            crate::portals::Display {
+                id: "d2".to_string(),
+                x: 1920.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+                scale: 1.0,
+                primary: false,
+                name: "Right".to_string(),
+            },
+        ]);
+        a.add_client(peer("win-pc", "192.168.4.50"));
+        a.set_peer_displays(
+            "win-pc",
+            vec![crate::portals::Display {
+                id: "w1".to_string(),
+                x: 0.0,
+                y: 0.0,
+                w: 2560.0,
+                h: 1440.0,
+                scale: 1.0,
+                primary: true,
+                name: "Main".to_string(),
+            }],
+        );
+        {
+            let mut s = a.inner.write();
+            s.kvm.portals_on = true;
+            s.kvm.portal_keys = "both".to_string();
+        }
+        let remote_rule = crate::portals::PortalRule {
+            id: "r1".to_string(),
+            source: crate::portals::PortalEndpoint {
+                display: "d1".to_string(),
+                side: "left".to_string(),
+                from: 0.0,
+                to: 0.5,
+            },
+            target: crate::portals::PortalEndpoint {
+                display: "w1".to_string(),
+                side: "right".to_string(),
+                from: 0.0,
+                to: 0.5,
+            },
+            modifiers: vec!["Command".to_string()],
+            key: String::new(),
+        };
+        a.set_portals("win-pc", vec![remote_rule]).unwrap();
+
+        let conflicting_local = crate::portals::PortalRule {
+            id: "l-bad".to_string(),
+            source: crate::portals::PortalEndpoint {
+                display: "d1".to_string(),
+                side: "left".to_string(),
+                from: 0.25,
+                to: 0.75,
+            },
+            target: crate::portals::PortalEndpoint {
+                display: "d2".to_string(),
+                side: "right".to_string(),
+                from: 0.0,
+                to: 1.0,
+            },
+            modifiers: vec!["Command".to_string()],
+            key: String::new(),
+        };
+        assert!(a.set_portals(crate::portals::LOCAL_PEER, vec![conflicting_local]).is_err());
+
+        let valid_local = crate::portals::PortalRule {
+            id: "l1".to_string(),
+            source: crate::portals::PortalEndpoint {
+                display: "d1".to_string(),
+                side: "left".to_string(),
+                from: 0.6,
+                to: 1.0,
+            },
+            target: crate::portals::PortalEndpoint {
+                display: "d2".to_string(),
+                side: "right".to_string(),
+                from: 0.0,
+                to: 1.0,
+            },
+            modifiers: vec!["Command".to_string()],
+            key: String::new(),
+        };
+        a.set_portals(crate::portals::LOCAL_PEER, vec![valid_local]).unwrap();
+
+        let snap = a.snapshot();
+        assert!(snap.kvm_state.portals.supported);
+        assert!(snap.kvm_state.portals.on);
+        assert_eq!(snap.kvm_state.portals.keys, "both");
+        assert_eq!(snap.kvm_state.portals.mine.len(), 2);
+        let self_peer = snap
+            .kvm_state
+            .portals
+            .peers
+            .iter()
+            .find(|p| p.id == crate::portals::LOCAL_PEER)
+            .expect("local self peer present");
+        assert_eq!(self_peer.local, Some(true));
+        assert_eq!(self_peer.rules.len(), 1);
+        assert_eq!(self_peer.reserved_sources.as_ref().map(|v| v.len()), Some(1));
+        assert_eq!(a.portal_exits_for("win-pc")[0].modifiers, vec!["Command".to_string()]);
     }
 }

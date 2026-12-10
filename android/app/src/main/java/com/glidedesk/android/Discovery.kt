@@ -51,7 +51,11 @@ class Discovery(
     private val onInvite: (Found) -> Unit,
 ) {
     val found = ConcurrentHashMap<String, Found>()
+    @Volatile var onHost: ((Found) -> Unit)? = null
     @Volatile var error = ""
+    // Android refuses packets to the network (EPERM on every beacon): local network access is blocked.
+    @Volatile var lanBlocked = false
+        private set
     @Volatile private var sock: DatagramSocket? = null
     @Volatile private var running = false
     private var lock: WifiManager.MulticastLock? = null
@@ -135,7 +139,21 @@ class Discovery(
 
     private fun beacon() {
         val m = beaconMsg()
-        for (t in targets()) send(m, t)
+        var sent = 0
+        var refused = 0
+        for (t in targets()) when (send(m, t)) {
+            Sent.OK -> sent++
+            Sent.REFUSED -> refused++
+            else -> {}
+        }
+        if (sock != null && (sent > 0 || refused > 0)) blocked(refused > 0 && sent == 0)
+    }
+
+    private fun blocked(on: Boolean) {
+        if (lanBlocked == on) return
+        lanBlocked = on
+        Log.w("GlideDesk", if (on) "discovery: Android refuses packets to the network (EPERM): local network access is blocked (Nearby devices permission)" else "discovery: the network is reachable again")
+        onChange()
     }
 
     fun clearInvite(id: String) {
@@ -158,12 +176,27 @@ class Discovery(
         return out
     }
 
-    private fun send(m: JSONObject, address: String, port: Int = Proto.DISCOVERY_PORT) {
-        val s = sock ?: return
-        runCatching {
+    private enum class Sent { OK, REFUSED, FAILED, NO_SOCKET }
+
+    private fun send(m: JSONObject, address: String, port: Int = Proto.DISCOVERY_PORT): Sent {
+        val s = sock ?: return Sent.NO_SOCKET
+        return try {
             val b = m.toString().toByteArray()
             s.send(DatagramPacket(b, b.size, InetAddress.getByName(address), port))
+            Sent.OK
+        } catch (e: Exception) {
+            if (refusedByAndroid(e)) Sent.REFUSED else Sent.FAILED
         }
+    }
+
+    private fun refusedByAndroid(e: Throwable): Boolean {
+        var c: Throwable? = e
+        while (c != null) {
+            if (c is android.system.ErrnoException && c.errno == android.system.OsConstants.EPERM) return true
+            if (c.message?.contains("EPERM") == true) return true
+            c = c.cause
+        }
+        return false
     }
 
     private fun receiveLoop() {
@@ -186,6 +219,7 @@ class Discovery(
                     val text = String(p.data, 0, p.length)
                     val from = p.address.hostAddress ?: continue
                     val port = p.port
+                    if (lanBlocked && !p.address.isLoopbackAddress) blocked(false)
                     dispatch { handle(text, from, port) }
                 }
             } catch (e: Exception) {
@@ -204,7 +238,7 @@ class Discovery(
         val me = self().getString("id")
         if (m.optInt("v") != Proto.VERSION || m.optString("id").isEmpty() || m.optString("id") == me) return
         val t = m.optString("t")
-        if (t == Proto.T.PROBE) return send(beaconMsg(), address, port)
+        if (t == Proto.T.PROBE) { send(beaconMsg(), address, port); return }
         if (t != Proto.T.BEACON && t != Proto.T.INVITE) return
         val os = m.optString("os", "mac")
         if (os == Proto.OS) return // other phones: nothing to do with them
@@ -222,6 +256,7 @@ class Discovery(
             invited = (old?.invited ?: false) || t == Proto.T.INVITE,
         )
         found[id] = d
+        if (t == Proto.T.BEACON) onHost?.invoke(d)
         if (t == Proto.T.INVITE) onInvite(d)
         if (old == null || old.name != d.name || old.address != d.address || old.invited != d.invited) onChange()
     }

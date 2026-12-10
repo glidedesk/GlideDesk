@@ -436,6 +436,23 @@ pub fn phone_open_app(
     }
 }
 
+#[tauri::command]
+pub fn phone_inject_text(
+    text: String,
+    phone_mgr: State<'_, PhoneManager>,
+) -> Result<(), String> {
+    let trimmed: String = text.chars().take(1000).collect();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let guard = phone_mgr.session.read();
+    if let Some(ref sess) = *guard {
+        sess.inject_text(&trimmed)
+    } else {
+        Err("No active phone session connected".to_string())
+    }
+}
+
 /// `id`/`name` identify the app the person long-pressed on the Phone page. Pinning an app to
 /// this computer's Start menu is not implemented, so the arguments are recorded and the phone's
 /// app switcher is opened instead of pretending something was pinned.

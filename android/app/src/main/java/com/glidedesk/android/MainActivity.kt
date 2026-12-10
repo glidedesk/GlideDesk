@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -471,6 +473,9 @@ private fun OverviewPage(core: Core, v: Int, connection: Boolean) {
     if (!connection && host != null) PageHead(host.name, listOfNotNull("Connected", core.net.via, link.rttMs?.let { "$it ms" }).joinToString(" · "))
     else if (LocalConfiguration.current.screenWidthDp >= 600) PageHead("Connection", listOf(me, ip).filter { it.isNotEmpty() }.joinToString(" · "))
     else PageHead("Connection", listOf(me, ip).filter { it.isNotEmpty() }.joinToString(" · "))
+
+    // Android blocks GlideDesk from the network (#411): say so and how to allow it.
+    if (core.discovery.lanBlocked) LanBlockedNote()
 
     // The computer rang this phone: Stop here too (and on its notification).
     if (core.dev.ringing) Row(
@@ -974,6 +979,8 @@ private fun ScreenPage(core: Core, v: Int) {
             MacRow("Tap", if (core.remote.tapClick) "Clicks" else "No action (Tap to click is off in Remote)")
             MacRow("Touch and hold", "Right-click")
             MacRow("Two fingers", "Scrolls")
+            MacRow("Zoom", "Pinch to zoom. Swipe with three fingers to move the enlarged image.")
+            MacRow("Drag", "While zoomed in, hold briefly, then slide to drag.")
         } else {
             MacRow("Tap", "Clicks")
             MacRow("Touch and hold", "Right-click")
@@ -1191,6 +1198,7 @@ private fun RemotePage(core: Core, v: Int) {
             MacSlider(r.speed, 0.3f..3f, 0, { "%.1f×".format(java.util.Locale.ROOT, it) }) { r.setSpeed(it) }
         }
         SwitchRow("Tap to click", "Tap to click. When off, use the click buttons.", r.tapClick) { r.setTapClick(it) }
+        SwitchRow("Reverse touchpad scrolling", "Scroll the other way: fingers down scroll down, as a mouse wheel", r.flipScroll) { r.setFlipScroll(it) }
         SwitchRow("Smooth motion", "Smoother pointer movement on $name, with about one frame of added delay", r.smooth) { r.setSmooth(it) }
     }
     BtPadCard(core)
@@ -1449,12 +1457,86 @@ private fun SoundStart(core: Core) {
 // ---- General ----
 
 @Composable
+private fun LanBlockedNote() {
+    val ctx = LocalContext.current
+    Note("Android is blocking GlideDesk from your Wi-Fi network, so computers only find this device over Bluetooth. In Permissions, set Nearby devices to Allow.", "warn")
+    Row(Modifier.padding(bottom = 14.dp)) {
+        Primary("Open permissions") {
+            runCatching {
+                ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+}
+
+private class SettingsSection(
+    val id: String,
+    val label: String,
+    val hint: String,
+    val icon: ImageVector,
+    val colors: List<Color>,
+)
+
+@Composable
+private fun SettingsList(sections: List<SettingsSection>, pick: (String) -> Unit) {
+    MacCard {
+        sections.forEachIndexed { i, x ->
+            Column {
+                if (i > 0) Box(Modifier.padding(start = 60.dp).fillMaxWidth().height(0.5.dp).background(pal.line))
+                Row(
+                    Modifier.fillMaxWidth().clickable { pick(x.id) }.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Tile(x.icon, x.colors, 30)
+                    Column(Modifier.weight(1f)) {
+                        Text(x.label, color = pal.text, fontSize = 15.5.sp, fontWeight = FontWeight.Medium)
+                        Text(x.hint, color = pal.muted, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(Ico.right, null, tint = pal.muted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHead(title: String, back: () -> Unit) {
+    BackHandler(onBack = back)
+    Row(
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(CircleShape).clickable(onClick = back),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Ico.left, "Back", tint = pal.accent, modifier = Modifier.size(20.dp))
+        }
+        Text(title, color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
 private fun GeneralPage(core: Core, v: Int) {
     @Suppress("UNUSED_EXPRESSION") v // redraw on every Core change (Compose skips unread parameters)
     val ctx = LocalContext.current
     val name = them(core)
     var dev by remember { mutableStateOf(core.store.deviceName) }
-    PageHead("General", "")
+    var tab by rememberSaveable { mutableStateOf("") }
+    val sections = listOf(
+        SettingsSection("general", "General", "This device", Ico.general, listOf(Color(0xFFAEAEB2), Color(0xFF636366))),
+        SettingsSection("connections", "Connections", "Reconnecting, network, Bluetooth and paired computers", Ico.link, listOf(Color(0xFF5AC8FA), Color(0xFF0A84FF))),
+        SettingsSection("permissions", "Permissions", "What GlideDesk may use on this device", Ico.shield, listOf(Color(0xFF5EE07A), Color(0xFF30B94D))),
+        SettingsSection("appearance", "Appearance", "Theme and accent colour", Ico.display, listOf(Color(0xFFBF5AF2), Color(0xFF5E5CE6))),
+    )
+    if (tab.isEmpty() || sections.none { it.id == tab }) {
+        PageHead("General", "")
+        SettingsList(sections) { tab = it }
+        return
+    }
+    SectionHead(sections.first { it.id == tab }.label) { tab = "" }
+
     val pm = ctx.getSystemService(PowerManager::class.java)
     @Composable
     fun Setup(label: String, hint: String, done: Boolean, action: String, first: Boolean = false, onClick: () -> Unit) =
@@ -1462,15 +1544,14 @@ private fun GeneralPage(core: Core, v: Int) {
     // Bluetooth and Wi-Fi Direct, for a computer not on this network.
     val nearbyPerms = (Ble.permissions() + BleServe.permissions() + Direct.permission()).distinct().toTypedArray()
     val nearbyAllowed = nearbyPerms.all { ctx.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
-    val askNearby = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+    val askNearby = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
     ) { core.changed() }
-    val askNotify = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    val askNotify = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
     ) { core.changed() }
-    // Every permission and feature in one place: each is asked for only when switched on elsewhere,
-    // or here.
-    MacCard("Permissions") {
+
+    if (tab == "permissions") MacCard("Permissions") {
         if (Build.VERSION.SDK_INT >= 33) Setup("Notifications", "Incoming files, pairing requests and connection status",
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED, "Allow") {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -1520,8 +1601,10 @@ private fun GeneralPage(core: Core, v: Int) {
             },
             core.adb.autoOffEnabled, enabled = core.adb.canEnable,
         ) { core.adb.setAutoOff(it) }
-        Setup("Nearby devices", "Use Bluetooth and Wi-Fi Direct when $name isn’t on this network", nearbyAllowed, "Allow") {
-            askNearby.launch(nearbyPerms)
+        val lanBlocked = core.discovery.lanBlocked
+        Setup("Nearby devices", if (lanBlocked) "Android is blocking GlideDesk from your Wi-Fi network. Set Nearby devices to Allow" else "Use Bluetooth and Wi-Fi Direct when $name isn’t on this network", nearbyAllowed && !lanBlocked, "Allow") {
+            if (lanBlocked) ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
+            else askNearby.launch(nearbyPerms)
         }
         if (core.input.supported) Setup("Mouse and keyboard", "Lets $name control this phone on any network without wireless debugging", core.input.on, "Allow") { core.input.openSettings() }
         else MacRow("Mouse and keyboard", "Uses wireless debugging. Accessibility control is available in the full version of GlideDesk.")
@@ -1532,8 +1615,8 @@ private fun GeneralPage(core: Core, v: Int) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}")))
         }
     }
-    AppearanceCard()
-    MacCard("This device") {
+    if (tab == "appearance") AppearanceCard()
+    if (tab == "general") MacCard("This device") {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Name", color = pal.text, fontSize = 15.sp)
             Text("How this device appears on your computers", color = pal.muted, fontSize = 12.5.sp)
@@ -1544,24 +1627,34 @@ private fun GeneralPage(core: Core, v: Int) {
             }
         }
     }
-    MacCard("Not on the same network") {
-        BleSwitch(core, "Allow Nearby devices permission above", first = true)
-        SwitchRow("Turn off Bluetooth on Wi-Fi connections", if (core.bleWifiOff) "Turns Bluetooth off while connected to $name over the same Wi-Fi network"
-            else "Bluetooth stays on as a backup if Wi-Fi drops", core.bleWifiOff) { core.store.setFlag("bleWifiOff", it); core.changed() }
-        val n = core.net
-        if (n.state != "idle") MacRow("Wi-Fi", when (n.state) {
-            "asking", "hosting" -> "Starting a direct Wi-Fi link…"
-            "joining" -> "Joining $name’s Wi-Fi…"
-            "joined" -> "On a direct Wi-Fi link with $name"
-            "failed" -> n.error
-            else -> ""
-        })
-    }
-    if (core.hosts().isNotEmpty()) MacCard("Paired") {
-        core.hosts().forEachIndexed { i, h ->
-            MacRow(h.name, if (core.host?.id == h.id) (if (core.link.wired) "Connected over USB" else if (core.link.ble) "Connected over Bluetooth" else "Connected") else "Last address ${h.address}", first = i == 0) {
-                if (core.host?.id == h.id) Pill("Online", "good")
-                TextButton(onClick = { core.forget(h.id) }) { Text("Forget", color = pal.muted) }
+    if (tab == "connections") {
+        MacCard("Performance") {
+            SwitchRow(
+                "Prioritize performance over battery life",
+                "Keep CPU and Wi-Fi awake while connected over the network so Doze does not drop the link.",
+                core.performance,
+                first = true,
+            ) { core.setPerformance(it) }
+        }
+        MacCard("Not on the same network") {
+            BleSwitch(core, "Allow Nearby devices permission above", first = true)
+            SwitchRow("Turn off Bluetooth on Wi-Fi connections", if (core.bleWifiOff) "Turns Bluetooth off while connected to $name over the same Wi-Fi network"
+                else "Bluetooth stays on as a backup if Wi-Fi drops", core.bleWifiOff) { core.store.setFlag("bleWifiOff", it); core.changed() }
+            val n = core.net
+            if (n.state != "idle") MacRow("Wi-Fi", when (n.state) {
+                "asking", "hosting" -> "Starting a direct Wi-Fi link…"
+                "joining" -> "Joining $name’s Wi-Fi…"
+                "joined" -> "On a direct Wi-Fi link with $name"
+                "failed" -> n.error
+                else -> ""
+            })
+        }
+        if (core.hosts().isNotEmpty()) MacCard("Paired") {
+            core.hosts().forEachIndexed { i, h ->
+                MacRow(h.name, if (core.host?.id == h.id) (if (core.link.wired) "Connected over USB" else if (core.link.ble) "Connected over Bluetooth" else "Connected") else "Last address ${h.address}", first = i == 0) {
+                    if (core.host?.id == h.id) Pill("Online", "good")
+                    TextButton(onClick = { core.forget(h.id) }) { Text("Forget", color = pal.muted) }
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 /* GlideDesk — Copyright (C) 2026 GlideDesk Contributors. GPL-3.0, see LICENSE. */
-:root { color-scheme: dark; --bg: #0b0b0d; --card: #1c1c1e; --pad: #151517; --line: #2c2c2e; --text: #f5f5f7; --muted: #98989d; --accent: #0a84ff; }
+:root { color-scheme: dark; --bg: #0b0b0d; --card: #1c1c1e; --pad: #151517; --line: #2c2c2e; --text: #f5f5f7; --muted: #98989d; --accent: #0a84ff;
+  --st: env(safe-area-inset-top, 0px); --sb: env(safe-area-inset-bottom, 0px); --sl: env(safe-area-inset-left, 0px); --sr: env(safe-area-inset-right, 0px); }
 html, body {
   margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font: 15px system-ui, sans-serif;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; overscroll-behavior: none;
@@ -8,17 +9,17 @@ button { font: inherit; color: var(--text); background: var(--card); border: 1px
 button.down, button.on { background: var(--accent); border-color: var(--accent); }
 body:not(.pad) .pad-only, body:not(.gamepad) .game-only { display: none !important; }
 
-#top { position: fixed; top: 0; left: 0; right: 0; height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 14px; box-sizing: border-box; background: var(--card); z-index: 2; }
+#top { position: fixed; top: 0; left: 0; right: 0; height: calc(48px + var(--st)); display: flex; align-items: center; gap: 8px; padding: var(--st) calc(10px + var(--sr)) 0 calc(14px + var(--sl)); box-sizing: border-box; background: var(--card); z-index: 2; }
 #name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #top button { height: 34px; padding: 0 12px; font-size: 14px; }
 #b-close { width: 40px; padding: 0; }
-#note { position: fixed; top: 56px; left: 12px; right: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 159, 10, 0.18); font-size: 13.5px; line-height: 1.4; z-index: 3; pointer-events: none; }
+#note { position: fixed; top: calc(56px + var(--st)); left: 12px; right: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 159, 10, 0.18); font-size: 13.5px; line-height: 1.4; z-index: 3; pointer-events: none; }
 /* Remote off on the computer: turned on from here (pair.sync, like every two-way switch). */
 #note-on { display: block; margin-top: 8px; height: 34px; padding: 0 14px; font-size: 14px; background: var(--accent); border-color: var(--accent); pointer-events: auto; }
 #note-on[hidden] { display: none; }
 
 /* ---- touchpad ---- */
-#pad-view { position: fixed; top: 48px; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 14px; box-sizing: border-box; }
+#pad-view { position: fixed; top: calc(48px + var(--st)); left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px calc(12px + var(--sr)) calc(14px + var(--sb)) calc(12px + var(--sl)); box-sizing: border-box; }
 #keys { flex: none; display: flex; gap: 6px; overflow-x: auto; touch-action: pan-x; scrollbar-width: none; }
 #keys::-webkit-scrollbar { display: none; }
 #keys button { flex: none; min-width: 46px; height: 40px; padding: 0 10px; font-size: 14px; }

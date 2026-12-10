@@ -37,9 +37,18 @@ class Core private constructor(val ctx: Context) : Link.Events {
         { id -> store.hosts().any { it.id == id } }, ::changed, ::onInvite)
     val bleOn get() = store.flag("ble", true)
     val bleWifiOff get() = store.flag("bleWifiOff", true) // General's Turn off Bluetooth on Wi-Fi connections (bleTick)
+    val performance get() = store.flag("performance", false)
+    fun setPerformance(on: Boolean) {
+        store.setFlag("performance", on)
+        performanceTick()
+        changed()
+    }
     // … and PCs that connect to us: this phone advertises (BleServe.kt), as a PC's Bluetooth often can't.
     val serve = BleServe(ctx, { JSONObject().put("id", store.deviceId).put("name", store.deviceName).put("os", Proto.OS) }, ::changed, ::onServeOpen)
-    init { link.bleRx = { maxOf(ble.lastDown, serve.lastRx) } }
+    init {
+        link.bleRx = { maxOf(ble.lastDown, serve.lastRx) }
+        discovery.onHost = { lateResume() }
+    }
 
     // An unpaired computer asked us to pair (shown until acted on).
     @Volatile var invite: Found? = null; private set
@@ -96,6 +105,7 @@ class Core private constructor(val ctx: Context) : Link.Events {
         Notify.channels(ctx)
         updates.start()
         if (store.flag("remote.btpad", false)) btPad.start()
+        bg.scheduleWithFixedDelay({ runCatching { performanceTick() }.onFailure { Log.e("GlideDesk", "performance", it) } }, 2, 2, TimeUnit.SECONDS)
         bg.scheduleWithFixedDelay({ runCatching { bleTick() }.onFailure { Log.e("GlideDesk", "ble", it) } }, 2, 2, TimeUnit.SECONDS)
     }
 
@@ -352,7 +362,7 @@ class Core private constructor(val ctx: Context) : Link.Events {
         }
         // Dropped by accident (not let go, replaced, forgotten or closed here): try to get it back.
         val accidental = code == null || code !in setOf("local", Proto.E.RELEASED, Proto.E.REPLACED, Proto.E.BAD_TOKEN, Proto.E.BUSY, Proto.E.ASLEEP)
-        if (!accidental || link.state == "failed") return
+        if (!accidental || link.state == "failed") { resumeHost = null; return }
         if (resumeUntil == 0L) resumeUntil = System.currentTimeMillis() + Proto.PHONE_GRACE_MS
         resumeHost = host
         bg.schedule({ resume() }, 1500, TimeUnit.MILLISECONDS)
@@ -369,7 +379,45 @@ class Core private constructor(val ctx: Context) : Link.Events {
         resumeUntil = until // connect() clears it; keep the window open for the next drop
     }
 
+    @Volatile private var lateTried = 0L
+    private fun lateResume() {
+        val h = resumeHost ?: return
+        val now = System.currentTimeMillis()
+        if (now <= resumeUntil || link.connected || link.state == "connecting" || link.pair != null) return
+        if (now - lateTried < LATE_RESUME_MS || discovery.found[h.id] == null) return
+        lateTried = now
+        Log.i("GlideDesk", "${h.name} is back on the network: reconnecting")
+        resumeUntil = now + Proto.PHONE_GRACE_MS
+        bg.execute { resume() }
+    }
+
+    private val perfWake = runCatching {
+        (ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "GlideDesk:performance")
+    }.getOrNull()?.apply { setReferenceCounted(false) }
+    @Suppress("DEPRECATION")
+    private val perfWifi = runCatching {
+        (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager).createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "GlideDesk:performance")
+    }.getOrNull()?.apply { setReferenceCounted(false) }
+    private var perfHeld = false
+    private var perfAt = 0L
+
+    @Synchronized private fun performanceTick() {
+        val on = performance && link.connected && !link.ble
+        val now = System.currentTimeMillis()
+        if (on) {
+            if (!perfHeld || now - perfAt > PERF_HOLD_MS / 2) { runCatching { perfWake?.acquire(PERF_HOLD_MS) }; perfAt = now }
+            if (!perfHeld) { runCatching { perfWifi?.acquire() }; perfHeld = true; Log.i("GlideDesk", "performance: the CPU and Wi-Fi stay awake while connected") }
+        } else if (perfHeld) {
+            perfHeld = false
+            runCatching { if (perfWake?.isHeld == true) perfWake.release() }
+            runCatching { if (perfWifi?.isHeld == true) perfWifi.release() }
+            Log.i("GlideDesk", "performance: may sleep")
+        }
+    }
+
     companion object {
+        private const val LATE_RESUME_MS = 30_000L
+        private const val PERF_HOLD_MS = 10 * 60_000L
         @Volatile private var instance: Core? = null
         fun get(ctx: Context): Core = instance ?: synchronized(this) {
             instance ?: Core(ctx.applicationContext).also { instance = it; it.start() }

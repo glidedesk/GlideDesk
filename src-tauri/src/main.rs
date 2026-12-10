@@ -8,12 +8,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod applog;
+mod capsync;
 mod commands;
 mod kvm;
 mod keylayout;
 mod inputmethod;
 #[allow(dead_code)] // Public API; callers arrive with the layout UI wiring.
 mod kvm_geom;
+mod portals;
 mod pairsync;
 mod fastfile;
 mod fileclip;
@@ -108,6 +110,9 @@ fn main() {
                 handle.clone(),
             ));
             clip_watcher.start();
+
+            // 2b. Populate local display geometry for Cursor Portals and layout checks.
+            state.set_local_displays(kvm::native_displays());
 
             // 3. Start Native KVM Hook Engine (Phase 3: low-level mouse/keyboard & edge detection)
             kvm::hook_engine::start_hooks(handle.clone(), state.clone(), network.clone());
@@ -245,6 +250,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::set_kvm,
+            commands::set_portals,
             commands::set_layout,
             commands::set_keys,
             commands::set_net,
@@ -302,6 +308,7 @@ fn main() {
             phone::phone_assets,
             phone::set_phone,
             phone::phone_open_app,
+            phone::phone_inject_text,
             phone::phone_app_menu,
             phone::phone_close_view,
             phone::phone_install_full,

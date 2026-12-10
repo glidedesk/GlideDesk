@@ -35,6 +35,33 @@
   let speed = 1; // the touchpad's pointer speed (opts.speed)
   let tapClick = true; // a quick tap left-clicks (opts.tap)
   let penOn = true; // a stylus is a pen (opts.pen); off: a mouse
+  let zoom = 1, panX = 0, panY = 0;
+  let touchpadZoom = false; // opts.touchpadZoom, available in the phone viewer
+  let viewGestures = false;
+  const supportsViewGestures = () => touchpadZoom && touchMode === 'pad';
+
+  function fitRect() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const W = window.innerWidth, H = window.innerHeight;
+    if (!vw || !vh || W <= 0 || H <= 0) return null;
+    const k = Math.min(W / vw, H / vh);
+    return { x: (W - vw * k) / 2, y: (H - vh * k) / 2, w: vw * k, h: vh * k };
+  }
+  function resetLocalZoom() {
+    if (zoom === 1) return;
+    zoom = 1;
+    panX = panY = 0;
+    applyViewport();
+  }
+  function applyViewport() {
+    const r = zoom > 1 ? fitRect() : null;
+    const dx = r ? Math.max(0, (r.w * zoom - window.innerWidth) / 2) : 0;
+    const dy = r ? Math.max(0, (r.h * zoom - window.innerHeight) / 2) : 0;
+    panX = Math.max(-dx, Math.min(dx, panX));
+    panY = Math.max(-dy, Math.min(dy, panY));
+    video.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+  }
+  window.addEventListener('resize', () => { if (viewGestures) cancelViewTouch(); applyViewport(); });
 
   function setOverlay(t) {
     overlay.textContent = t || '';
@@ -48,6 +75,11 @@
   }
 
   function closePc() {
+    if (viewGestures) {
+      zoom = 1; panX = panY = 0;
+      applyViewport();
+    }
+    viewGestures = false;
     if (pc) pc.close();
     pc = null;
     session = null;
@@ -66,6 +98,7 @@
     // On a USB cable the computer sends its relay (msg.ice): the picture goes through adb.
     const my = (pc = new RTCPeerConnection(msg.ice || { iceServers: [] }));
     session = msg.session;
+    viewGestures = supportsViewGestures();
     const queue = (pending = []);
     setOverlay(`Connecting to ${name}…`);
     my.ontrack = (e) => {
@@ -132,7 +165,15 @@
         if (msg.name) name = msg.name;
         sound = msg.sound !== false;
         pacing = msg.pacing === 'smooth' ? 'smooth' : 'fast';
-        touchMode = msg.touch === 'direct' ? 'direct' : 'pad';
+        {
+          const nextTouch = msg.touch === 'direct' ? 'direct' : 'pad';
+          const leavingTouchpad = touchpadZoom && touchMode === 'pad' && nextTouch === 'direct';
+          if (nextTouch !== touchMode) cancelViewTouch();
+          touchMode = nextTouch;
+          touchpadZoom = msg.touchpadZoom === true;
+          if (viewGestures && leavingTouchpad) resetLocalZoom();
+          viewGestures = !!pc && supportsViewGestures();
+        }
         if (Number(msg.speed) > 0) speed = Number(msg.speed);
         tapClick = msg.tap === true;
         if (msg.pen === false && penOn) penLeave(); // switched off while it is near
@@ -151,11 +192,11 @@
   // ---- input ----
 
   function drawn() {
-    const vw = video.videoWidth, vh = video.videoHeight;
-    if (!vw || !vh) return null;
-    const W = window.innerWidth, H = window.innerHeight;
-    const k = Math.min(W / vw, H / vh);
-    return { x: (W - vw * k) / 2, y: (H - vh * k) / 2, w: vw * k, h: vh * k };
+    const r = fitRect();
+    if (!r) return null;
+    if (zoom === 1 && panX === 0 && panY === 0) return r;
+    const W = window.innerWidth / 2, H = window.innerHeight / 2;
+    return { x: (r.x - W) * zoom + W + panX, y: (r.y - H) * zoom + H + panY, w: r.w * zoom, h: r.h * zoom };
   }
   function norm(cx, cy, clamp) {
     const r = drawn();
@@ -167,15 +208,105 @@
     return { x, y };
   }
 
-  // Touch: one finger is the Mac's pointer; two fingers scroll.
+  // Touch: one finger controls the PC, two scroll or pinch, three pan locally.
   const touches = new Map(); // pointerId -> {x, y}
   let one = null; // {start, at, moved, dragging, timer, right}
   let two = null; // {x, y} average of the two fingers
   const SLOP = 10;
+  let gesture = null;
+  function cancelFinger() {
+    if (one) {
+      clearTimeout(one.timer);
+      if (one.dragging && one.p) send({ t: 'in.mu', x: one.p.x, y: one.p.y, b: B.LEFT });
+    }
+    one = null; two = null;
+  }
+  function cancelViewTouch() { cancelFinger(); gesture = null; touches.clear(); }
+  function fingerGeometry(ids) {
+    const p = ids.map((id) => touches.get(id));
+    if (p.some((v) => !v)) return null;
+    return {
+      x: p.reduce((n, v) => n + v.x, 0) / p.length,
+      y: p.reduce((n, v) => n + v.y, 0) / p.length,
+      span: p.length >= 2 ? Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) : 0,
+    };
+  }
+  function beginGesture() {
+    cancelFinger();
+    if (touches.size >= 4) { if (gesture) gesture.frozen = true; return; }
+    if (gesture && gesture.frozen) return;
+    if (gesture && gesture.latched) {
+      if (gesture.ids.length !== 2 || touches.size !== 3 || performance.now() - gesture.started >= 150) return;
+      zoom = gesture.zoom; panX = gesture.panX; panY = gesture.panY; applyViewport();
+    }
+    const ids = [...touches.keys()];
+    const at = fingerGeometry(ids);
+    gesture = { ids, at, last: at, zoom, panX, panY, started: performance.now(), latched: false, frozen: false, mode: null, queued: false };
+  }
+  function moveGesture(e) {
+    const g = gesture;
+    if (g.frozen || !g.ids.includes(e.pointerId)) return;
+    if (g.queued) return;
+    g.queued = true;
+    requestAnimationFrame(() => { g.queued = false; if (gesture === g) updateGesture(); });
+  }
+  function updateGesture(ending = false) {
+    const g = gesture;
+    if (!g || g.frozen) return;
+    const at = fingerGeometry(g.ids);
+    if (!at) { g.frozen = true; return; }
+    if (!g.latched) {
+      if (Math.hypot(at.x - g.at.x, at.y - g.at.y) <= SLOP &&
+          (g.ids.length !== 2 || Math.abs(at.span - g.at.span) <= SLOP)) return;
+      g.latched = true;
+      g.mode = g.ids.length === 3 ? 'pan' :
+        Math.abs(at.span - g.at.span) > Math.hypot(at.x - g.at.x, at.y - g.at.y) * 1.5 ? 'pinch' : 'scroll';
+    }
+    if (g.mode === 'scroll') {
+      const wait = 150 - (performance.now() - g.started);
+      if (!ending && wait > 0) {
+        if (!g.scrollTimer) g.scrollTimer = setTimeout(() => {
+          g.scrollTimer = null;
+          if (gesture === g) updateGesture();
+        }, wait);
+        return;
+      }
+      const dx = (g.last.x - at.x) * 2, dy = (g.last.y - at.y) * 2;
+      if (Math.abs(dx) + Math.abs(dy) >= 1) { send({ t: 'in.wh', dx, dy }); g.last = at; }
+      return;
+    }
+    if (!fitRect()) return;
+    if (g.mode === 'pan') {
+      panX = g.panX + at.x - g.at.x;
+      panY = g.panY + at.y - g.at.y;
+      applyViewport();
+      return;
+    }
+    const min = 1;
+    const max = Math.max(4, g.zoom);
+    const next = Math.max(min, Math.min(max, g.at.span > 0 ? g.zoom * at.span / g.at.span : g.zoom));
+    zoom = Math.abs(next - 1) < 0.05 ? 1 : next;
+    panX = at.x - window.innerWidth / 2 - (g.at.x - window.innerWidth / 2 - g.panX) * zoom / g.zoom;
+    panY = at.y - window.innerHeight / 2 - (g.at.y - window.innerHeight / 2 - g.panY) * zoom / g.zoom;
+    applyViewport();
+  }
+  function followCursor() {
+    if (!viewGestures) return;
+    const r = drawn();
+    if (!r || (r.w <= window.innerWidth && r.h <= window.innerHeight)) return;
+    const x = r.x + cur.x * r.w, y = r.y + cur.y * r.h;
+    const margin = 32;
+    if (x < margin) panX += margin - x;
+    else if (x > window.innerWidth - margin) panX += window.innerWidth - margin - x;
+    if (y < margin) panY += margin - y;
+    else if (y > window.innerHeight - margin) panY += window.innerHeight - margin - y;
+    applyViewport();
+  }
 
   function fingerDown(e) {
     if (penNear || performance.now() - penAway < 500) return; // the hand holding the pen
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (viewGestures && (touches.size > 1 || gesture)) { beginGesture(); return; }
     if (touchMode === 'pad') return padDown(e);
     if (touches.size === 1) {
       const p = norm(e.clientX, e.clientY, false);
@@ -203,6 +334,7 @@
   function fingerMove(e) {
     if (!touches.has(e.pointerId)) return;
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (viewGestures && gesture) return moveGesture(e);
     if (two && touches.size >= 2) {
       const [a, b] = [...touches.values()];
       const c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
@@ -230,7 +362,13 @@
   }
 
   function fingerUp(e) {
+    if (viewGestures && gesture) updateGesture(true);
     touches.delete(e.pointerId);
+    if (viewGestures && gesture) {
+      if (gesture.ids.includes(e.pointerId)) gesture.frozen = true;
+      if (!touches.size) gesture = null;
+      return;
+    }
     if (touches.size === 0) two = null;
     if (!one) return;
     if (touchMode === 'pad') return padUp(e);
@@ -243,24 +381,42 @@
     one = null;
   }
 
-  // Touchpad: the pointer moves by how far the finger slides (faster flicks go further) and the
-  // finger never clicks; held still it right-clicks. cur is the pointer, normalized like in.mm.
+  // Touchpad: the pointer moves by how far the finger slides (faster flicks go further).
+  // cur is the pointer, normalized like in.mm.
   const cur = { x: 0.5, y: 0.5 };
   function padDown(e) {
     if (touches.size === 1) {
-      one = { id: e.pointerId, sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, t0: performance.now(), moved: false, right: false };
-      one.timer = setTimeout(() => { // held still: a right click
+      const zoomed = touchpadZoom && zoom > 1;
+      const r = zoomed ? drawn() : null;
+      const x = e.clientX, y = e.clientY;
+      let reposition = null;
+      if (r) {
+        const cursorX = r.x + cur.x * r.w, cursorY = r.y + cur.y * r.h;
+        if (cursorX < 0 || cursorX > window.innerWidth || cursorY < 0 || cursorY > window.innerHeight) reposition = norm(x, y, true);
+      } else followCursor();
+      one = { id: e.pointerId, sx: x, sy: y, lx: x, ly: y, t0: performance.now(), moved: false, right: false, held: false, reposition };
+      one.timer = setTimeout(() => {
         if (!one || one.moved) return;
-        one.right = true;
-        send({ t: 'in.md', x: cur.x, y: cur.y, b: B.RIGHT });
-        send({ t: 'in.mu', x: cur.x, y: cur.y, b: B.RIGHT });
+        if (zoomed) one.held = true;
+        else padRightClick();
         TD.haptic();
       }, 550);
     } else if (touches.size === 2) {
-      if (one) { clearTimeout(one.timer); one = null; }
+      cancelFinger();
       const [a, b] = [...touches.values()];
       two = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     }
+  }
+  function placePadPointer() {
+    if (!one.reposition) return;
+    Object.assign(cur, one.reposition);
+    one.reposition = null;
+  }
+  function padRightClick() {
+    one.right = true;
+    placePadPointer();
+    send({ t: 'in.md', x: cur.x, y: cur.y, b: B.RIGHT });
+    send({ t: 'in.mu', x: cur.x, y: cur.y, b: B.RIGHT });
   }
   function padMove(e) {
     if (e.pointerId !== one.id) return;
@@ -270,6 +426,12 @@
       if (Math.hypot(e.clientX - one.sx, e.clientY - one.sy) <= SLOP) return;
       one.moved = true;
       clearTimeout(one.timer);
+      placePadPointer();
+      if (one.held) {
+        one.dragging = true;
+        one.p = cur;
+        send({ t: 'in.md', x: cur.x, y: cur.y, b: B.LEFT });
+      }
       one.lx = one.sx; // the slide counts from where the finger came down
       one.ly = one.sy;
     }
@@ -283,8 +445,11 @@
   }
   function padUp(e) {
     if (e.pointerId !== one.id) return;
+    if (one.dragging) { cancelFinger(); return; }
     clearTimeout(one.timer);
-    if (tapClick && !one.moved && !one.right && performance.now() - one.t0 < 300) {
+    if (one.held) padRightClick();
+    else if (tapClick && !one.moved && !one.right && performance.now() - one.t0 < 300) {
+      placePadPointer();
       send({ t: 'in.md', x: cur.x, y: cur.y, b: B.LEFT });
       send({ t: 'in.mu', x: cur.x, y: cur.y, b: B.LEFT });
     }
@@ -313,13 +478,7 @@
   function penNearNow() {
     if (!penNear) { // the hand comes with it: let go of what fingers were doing
       penNear = true;
-      if (one) {
-        clearTimeout(one.timer);
-        if (one.dragging) send({ t: 'in.mu', x: one.p.x, y: one.p.y, b: B.LEFT });
-      }
-      one = null;
-      two = null;
-      touches.clear();
+      cancelViewTouch();
     }
   }
   function penSend(t, e, b) {

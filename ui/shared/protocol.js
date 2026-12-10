@@ -98,6 +98,7 @@
       RTC_OFFER: 'rtc.offer',
       RTC_ANSWER: 'rtc.answer',
       RTC_ICE: 'rtc.ice',
+      RTC_DETAIL: 'rtc.detail', // Android -> desktop: {session, height}
       // input inside the Monitor 2 window (absolute, normalized), Windows -> Mac
       IN_MOVE: 'in.mm',
       IN_DOWN: 'in.md',
@@ -114,6 +115,9 @@
       KVM_HOME: 'kvm.home',
       KVM_LINK: 'kvm.link', // either {on}: mouse and keyboard sharing switched on/off (hotkey double-tap); the other side follows
       KVM_LOCK: 'kvm.lock', // either {on}: the cursor is locked on the device it is on (TwinDesk/ui/shared/cursorlock.js); sent only while one drives the other
+      KVM_DISPLAYS: 'kvm.displays', // either {displays: [{id, x, y, w, h, scale, primary, name}]}
+      KVM_IDENTIFY: 'kvm.identify',
+      KVM_CAPS: 'kvm.caps', // either {on?, num?}: my Caps Lock and Num Lock as I hand my input over
       KVM_NEXT: 'kvm.next', // multi-device: {route, to, side, offset}: a device we drive reached an edge that leads to device `to` (../docs/mesh.md)
       K_MOVE: 'k.mm',
       K_DOWN: 'k.md',
@@ -294,6 +298,7 @@
       SHARE_OFFER: 'share.offer', // phone->computer {on, port, secret, name}: its folder over WebDAV at its address, http://<it>:<port>/<secret>/<name>/; sent again when the session moves
       SHARE_HOST: 'share.host', // computer->phone {on, port, token, name}: this computer's folder, http://<computer>:<port>/<token>/<op>?p= (list, stat, file, mkdir, delete, rename)
       SHARE_SET: 'share.set', // phone->computer {serve}: switch the computer's folder for the phone on or off (its setting; share.host says how it is)
+      BLE_HOST: 'ble.host', // computer->iPhone or iPad {ads, ble}
       // Resume: `welcome` carries {resume: key}; the guest opens a second socket (another path to the
       // host, e.g. the network once both are on one) with hello {..., resume: key} and gets welcome
       // {resumed: true}: from then on both sides send on it, and the first socket stays as the

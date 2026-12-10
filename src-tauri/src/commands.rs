@@ -70,9 +70,29 @@ pub fn set_kvm(partial: Value, state: State<'_, AppState>, app: AppHandle) -> Re
         if let Some(ms) = partial.get("resistanceMs").and_then(|v| v.as_u64()) {
             s.kvm.resistance_ms = ms.min(5_000) as u32;
         }
+        if let Some(portals_on) = partial.get("portalsOn").and_then(|v| v.as_bool()) {
+            s.kvm.portals_on = portals_on;
+        }
+        if let Some(portal_keys) = partial.get("portalKeys").and_then(|v| v.as_str()) {
+            if matches!(portal_keys, "there" | "back" | "both") {
+                s.kvm.portal_keys = portal_keys.to_string();
+            }
+        }
         // Pointer speed and the rest are preferences: keep them for the next launch.
         crate::pairstore::save_kvm(&s.kvm);
     }
+    push_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_portals(
+    peer: String,
+    rules: Vec<crate::portals::PortalRule>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    state.set_portals(&peer, rules)?;
     push_state(&app, &state);
     Ok(())
 }

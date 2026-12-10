@@ -700,6 +700,14 @@ pub struct WireMessage {
     pub shot: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal: Option<serde_json::Value>,
+    #[serde(rename = "portalReturns", default, skip_serializing_if = "Option::is_none")]
+    pub portal_returns: Option<Vec<crate::portals::PortalExit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displays: Option<Vec<crate::portals::Display>>,
 
     // Chat / Messages fields
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -972,6 +980,10 @@ impl Default for WireMessage {
             parts: None,
             shot: None,
             on: None,
+            num: None,
+            portal: None,
+            portal_returns: None,
+            displays: None,
             app: None,
             key: None,
             app_name: None,
@@ -3009,6 +3021,28 @@ impl MeshServer {
                     };
                     let _ = out_tx.send(layout_sync).await;
 
+                    // Share our monitor geometry so cursor portals can target specific displays.
+                    let my_displays = {
+                        let d = state.local_displays();
+                        if d.is_empty() {
+                            let fresh = crate::kvm::native_displays();
+                            state.set_local_displays(fresh.clone());
+                            fresh
+                        } else {
+                            d
+                        }
+                    };
+                    if !my_displays.is_empty() {
+                        let _ = out_tx
+                            .send(WireMessage {
+                                t: "kvm.displays".to_string(),
+                                v: Some(1),
+                                displays: Some(my_displays),
+                                ..Default::default()
+                            })
+                            .await;
+                    }
+
                     // And what we share, so its Receive screen page starts out right.
                     let _ = out_tx
                         .send(crate::streaming::screen_state_message(state))
@@ -3019,6 +3053,27 @@ impl MeshServer {
                     if state.mesh_active() {
                         let roster = { state.inner.read().mesh.roster_message() };
                         let _ = out_tx.send(roster).await;
+                    }
+                } else {
+                    let my_displays = {
+                        let d = state.local_displays();
+                        if d.is_empty() {
+                            let fresh = crate::kvm::native_displays();
+                            state.set_local_displays(fresh.clone());
+                            fresh
+                        } else {
+                            d
+                        }
+                    };
+                    if !my_displays.is_empty() {
+                        let _ = out_tx
+                            .send(WireMessage {
+                                t: "kvm.displays".to_string(),
+                                v: Some(1),
+                                displays: Some(my_displays),
+                                ..Default::default()
+                            })
+                            .await;
                     }
                 }
 
@@ -3145,47 +3200,75 @@ impl MeshServer {
                             now
                         );
                     }
-                    // A chain: the pointer this device was handed walks off its own screen, and
-                    // another device is on that side. The device driving this one is asked to
-                    // take that device instead; this one does not drive anything itself.
-                    if let Some((side, frac)) =
-                        crate::mesh::chain::apply(crate::kvm::virtual_desktop_size(), dx, dy)
-                    {
+                    // A chain or portal exit: check if the driven pointer pushed into an armed
+                    // return portal first, then fall back to normal edge chaining (`kvm.next`).
+                    let chain_hit =
+                        crate::mesh::chain::apply(crate::kvm::virtual_desktop_size(), dx, dy);
+                    let (portal_only, portal_exit) =
+                        crate::kvm::check_driven_portal_return(&state, dx, dy);
+                    if let Some(payload) = portal_exit {
                         let from = {
                             let pid = peer_id_holder.read().clone();
                             state.device_id_for(pid.as_deref(), &peer_addr.to_string())
                         };
                         let driven_by_them = {
                             let s = state.inner.read();
-                            s.mesh.is_driven_by(&from)
+                            s.mesh.is_driven_by(&from) || (!state.mesh_active() && s.input == "driven")
                         };
                         if driven_by_them {
-                            if let crate::mesh::CrossingTarget::Device(to) =
-                                state.crossing_target(side)
-                            {
-                                // The device driving us is the one we came from: leaving towards
-                                // it is a return, which it notices from its own movement.
-                                if to != from {
-                                    let route = state.inner.read().mesh.peer_route;
-                                    log::info!(
-                                        "[Mesh] The pointer left on our {} towards {}; asking {} to take it",
-                                        side,
-                                        to,
-                                        from
-                                    );
-                                    let _ = out_tx
-                                        .send(WireMessage {
-                                            t: "kvm.next".to_string(),
-                                            v: Some(1),
-                                            route: Some(route),
-                                            to: Some(to),
-                                            side: Some(side.to_string()),
-                                            edge_at: Some(frac),
-                                            d: Some(vec![from.clone()]),
-                                            ..Default::default()
-                                        })
-                                        .await;
-                                    crate::mesh::chain::reset();
+                            log::info!(
+                                "[Portals] Driven pointer returning via portal '{}' (offset {:.3}) to {}",
+                                payload.id,
+                                payload.offset,
+                                from
+                            );
+                            let mut home_msg = crate::kvm::release_to_home_with_portal(
+                                &state,
+                                &app,
+                                Some(payload),
+                            );
+                            home_msg.d = Some(vec![from]);
+                            let _ = out_tx.send(home_msg).await;
+                            crate::mesh::chain::reset();
+                        }
+                    } else if !portal_only {
+                        if let Some((side, frac)) = chain_hit {
+                            let from = {
+                                let pid = peer_id_holder.read().clone();
+                                state.device_id_for(pid.as_deref(), &peer_addr.to_string())
+                            };
+                            let driven_by_them = {
+                                let s = state.inner.read();
+                                s.mesh.is_driven_by(&from)
+                            };
+                            if driven_by_them {
+                                if let crate::mesh::CrossingTarget::Device(to) =
+                                    state.crossing_target(side)
+                                {
+                                    // The device driving us is the one we came from: leaving towards
+                                    // it is a return, which it notices from its own movement.
+                                    if to != from {
+                                        let route = state.inner.read().mesh.peer_route;
+                                        log::info!(
+                                            "[Mesh] The pointer left on our {} towards {}; asking {} to take it",
+                                            side,
+                                            to,
+                                            from
+                                        );
+                                        let _ = out_tx
+                                            .send(WireMessage {
+                                                t: "kvm.next".to_string(),
+                                                v: Some(1),
+                                                route: Some(route),
+                                                to: Some(to),
+                                                side: Some(side.to_string()),
+                                                edge_at: Some(frac),
+                                                d: Some(vec![from.clone()]),
+                                                ..Default::default()
+                                            })
+                                            .await;
+                                        crate::mesh::chain::reset();
+                                    }
                                 }
                             }
                         }
@@ -3237,6 +3320,7 @@ impl MeshServer {
                 if !accepted {
                     log::debug!("[KVM] Ignoring a key: keyboard sharing is off here");
                 } else if let Some(vk) = pkt.vk {
+                    crate::kvm::note_driven_key(vk as u16, true);
                     // Ctrl+Alt+V is the file paste: ask the computer the files were
                     // copied on for them, and do not type the V into an app here.
                     if crate::fileclip::note_key(vk as u16, true) {
@@ -3264,6 +3348,7 @@ impl MeshServer {
             }
             "k.ku" | "remote.ku" => {
                 if let Some(vk) = pkt.vk {
+                    crate::kvm::note_driven_key(vk as u16, false);
                     // The release of the V that started a file paste is used up with it.
                     if !crate::fileclip::note_key(vk as u16, false) {
                         let _ = app.run_on_main_thread(move || {
@@ -3621,13 +3706,17 @@ impl MeshServer {
                             peer_addr.ip()
                         );
                         state.set_where_input("driven");
+                        crate::capsync::expect_handover();
                         // The other computer counts movement from the edge it crossed and
                         // gives control back when the movement returns to that point, so
                         // this pointer has to start there too. Any fraction left over from
                         // an earlier move must not nudge it off that point.
                         crate::kvm::reset_pending_motion();
                         let snap = state.snapshot();
-                        crate::kvm::NativeInputInjector::place_cursor_at_entry_edge(
+                        crate::kvm::place_driven_take(
+                            &snap.kvm_state.portals.mine,
+                            pkt.portal.as_ref(),
+                            pkt.portal_returns.as_deref(),
                             &snap.layout.side,
                             pkt.edge_at.unwrap_or(0.5),
                         );
@@ -3683,6 +3772,7 @@ impl MeshServer {
                         }
                         crate::mesh::TakeDecision::Accept { first } => {
                             state.accept_mesh_take(&from, route);
+                            crate::capsync::expect_handover();
                             if first {
                                 // Nothing held on the old screen may be held here: a Shift left
                                 // down over there would turn the next click into a selection.
@@ -3701,19 +3791,47 @@ impl MeshServer {
                             let entered = if keyboard_only {
                                 // A keyboard-only handover placed no pointer: nothing to track.
                                 crate::mesh::chain::reset();
+                                crate::kvm::clear_driven_portal_exits();
                                 None
                             } else {
-                                let at = crate::kvm::NativeInputInjector::place_cursor_at_entry_edge(
+                                let at = crate::kvm::place_driven_take(
+                                    &snap.kvm_state.portals.mine,
+                                    pkt.portal.as_ref(),
+                                    pkt.portal_returns.as_deref(),
                                     place_side,
                                     pkt.edge_at.unwrap_or(0.5),
                                 );
                                 // Track the pointer from this point on, so a hand that keeps going
-                                // can carry on into a device beyond this one (`mesh::chain`).
-                                crate::mesh::chain::place(
-                                    crate::kvm::virtual_desktop_size(),
-                                    place_side,
-                                    pkt.edge_at.unwrap_or(0.5),
-                                );
+                                // can carry on into a device beyond this one (`mesh::chain`) or
+                                // match a portal exit at the exact entered display coordinate.
+                                if pkt.portal.is_some() {
+                                    if let Some((ix, iy)) = at {
+                                        let (vx, vy, vw, vh) =
+                                            crate::kvm::hook_engine::get_virtual_desktop_bounds();
+                                        let size = if vw > 0 && vh > 0 {
+                                            (vw as f64, vh as f64)
+                                        } else {
+                                            crate::kvm::virtual_desktop_size()
+                                        };
+                                        crate::mesh::chain::place_at(
+                                            size,
+                                            ix as f64 - vx as f64,
+                                            iy as f64 - vy as f64,
+                                        );
+                                    } else {
+                                        crate::mesh::chain::place(
+                                            crate::kvm::virtual_desktop_size(),
+                                            place_side,
+                                            pkt.edge_at.unwrap_or(0.5),
+                                        );
+                                    }
+                                } else {
+                                    crate::mesh::chain::place(
+                                        crate::kvm::virtual_desktop_size(),
+                                        place_side,
+                                        pkt.edge_at.unwrap_or(0.5),
+                                    );
+                                }
                                 at
                             };
                             FIRST_MOVE_SINCE_TAKE.store(
@@ -3958,20 +4076,46 @@ impl MeshServer {
                     pkt.route.unwrap_or(0)
                 );
                 state.set_where_input("home");
+                crate::capsync::expect_handover();
                 crate::kvm::clear_driving_side();
+                crate::kvm::clear_driven_portal_exits();
                 crate::kvm::reset_pending_motion();
                 crate::mesh::chain::reset();
                 // A shortcut held over the link must not survive the pointer leaving,
                 // or a later V here would turn into a file paste.
                 crate::fileclip::reset();
                 crate::kvm::NativeInputInjector::release_all_keys();
-                // This computer may have followed the other pointer just past the edge.
-                // Bringing it in also disarms the edge: control has just changed hands,
-                // so a pointer still resting on the seam must not hand it straight back.
-                crate::kvm::NativeInputInjector::keep_cursor_visible();
+                // If the peer returned through a specific portal, place the driver cursor back
+                // onto that portal's source stretch rather than clamping the old position.
+                let returned_via_portal = pkt
+                    .portal
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<crate::portals::PortalHomePayload>(v.clone()).ok())
+                    .map(|payload| crate::kvm::return_to_driver_portal(state, &from, &payload))
+                    .unwrap_or(false);
+                if !returned_via_portal {
+                    // This computer may have followed the other pointer just past the edge.
+                    // Bringing it in also disarms the edge: control has just changed hands,
+                    // so a pointer still resting on the seam must not hand it straight back.
+                    crate::kvm::NativeInputInjector::keep_cursor_visible();
+                }
                 crate::kvm::reset_edge_dwell();
                 let snap = state.snapshot();
                 let _ = app.emit("state-change", &snap);
+            }
+            "kvm.displays" => {
+                if let Some(list) = pkt.displays.clone() {
+                    let from = {
+                        let pid = peer_id_holder.read().clone();
+                        state.device_id_for(pid.as_deref(), &peer_addr.to_string())
+                    };
+                    state.set_peer_displays(&from, list);
+                    let snap = state.snapshot();
+                    let _ = app.emit("state-change", &snap);
+                }
+            }
+            "kvm.caps" => {
+                crate::capsync::on_peer_caps(pkt.on, pkt.num);
             }
             "window.handoff.offer" => {
                 if let (Some(ref wid), Some(ref wname)) = (&pkt.id, &pkt.name) {

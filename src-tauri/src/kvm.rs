@@ -131,22 +131,48 @@ pub fn rearm_edge_dwell() {
 /// The state half of [`release_to_home`], with no app handle and no key injection, so the
 /// sequence itself can be asserted in a unit test.
 ///
-/// Reads the route before the role is cleared, ends the role and the mesh handover, and re-arms
-/// the seam. Returns the `kvm.home` packet naming the route.
-pub(crate) fn release_to_home_state(state: &AppState) -> WireMessage {
+/// Reads the route and any incoming portal before the role is cleared, ends the role and the
+/// mesh handover, clears driven portal/modifier state, and re-arms the seam. Returns the
+/// `kvm.home` packet naming the route (and `portal` when returning via a portal).
+pub(crate) fn release_to_home_state_with_portal(
+    state: &AppState,
+    explicit_portal: Option<crate::portals::PortalHomePayload>,
+) -> WireMessage {
     let route = state.mesh_end_route();
+    // Returning through the portal the pointer came in by (or an explicit exit portal): the driver
+    // puts its own pointer on that portal's source stretch instead of the seam.
+    let portal = explicit_portal.or_else(|| {
+        let guard = DRIVEN_PORTALS.lock();
+        guard
+            .incoming_id
+            .as_ref()
+            .map(|id| crate::portals::PortalHomePayload {
+                id: id.clone(),
+                offset: guard.incoming_offset,
+            })
+    });
     state.set_where_input("home");
     state.mesh_local_takeover();
     clear_driving_side();
+    clear_driven_portal_exits();
+    *DRIVER_PORTAL.lock() = None;
     reset_pending_motion();
     crate::fileclip::reset();
     reset_edge_dwell();
-    WireMessage {
+    let mut msg = WireMessage {
         t: "kvm.home".to_string(),
         route: Some(route),
         v: Some(1),
         ..Default::default()
+    };
+    if let Some(p) = portal {
+        msg.portal = serde_json::to_value(p).ok();
     }
+    msg
+}
+
+pub(crate) fn release_to_home_state(state: &AppState) -> WireMessage {
+    release_to_home_state_with_portal(state, None)
 }
 
 /// Put the pointer and keyboard back on this computer, however the person asked for it.
@@ -158,12 +184,21 @@ pub(crate) fn release_to_home_state(state: &AppState) -> WireMessage {
 /// standing on it does not push straight back. Returns the `kvm.home` packet to send; the
 /// caller recenters the cursor, which is the one part that differs per platform (and on macOS
 /// must also move `LAST_PT`).
-pub(crate) fn release_to_home(state: &AppState, app: &AppHandle) -> WireMessage {
+pub(crate) fn release_to_home_with_portal(
+    state: &AppState,
+    app: &AppHandle,
+    explicit_portal: Option<crate::portals::PortalHomePayload>,
+) -> WireMessage {
     NativeInputInjector::release_all_keys();
-    let msg = release_to_home_state(state);
+    crate::capsync::expect_handover();
+    let msg = release_to_home_state_with_portal(state, explicit_portal);
     let new_snap = state.snapshot();
     let _ = app.emit("state-change", &new_snap);
     msg
+}
+
+pub(crate) fn release_to_home(state: &AppState, app: &AppHandle) -> WireMessage {
+    release_to_home_with_portal(state, app, None)
 }
 
 /// True once the pointer has *stayed* on the edge long enough to mean it.
@@ -767,6 +802,461 @@ pub fn reset_pending_motion() {
     PENDING_MOTION.lock().reset();
 }
 
+#[derive(Default, Clone)]
+struct DrivenPortalState {
+    incoming_id: Option<String>,
+    incoming_offset: f64,
+    exits: Vec<crate::portals::PortalExit>,
+    portal_only: bool,
+    entered_ms: u64,
+}
+
+static DRIVEN_PORTALS: std::sync::LazyLock<Mutex<DrivenPortalState>> =
+    std::sync::LazyLock::new(|| Mutex::new(DrivenPortalState::default()));
+
+static DRIVEN_MODS: std::sync::LazyLock<Mutex<std::collections::HashSet<u16>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+static DRIVER_PORTAL: std::sync::LazyLock<Mutex<Option<(String, crate::portals::PortalRule)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+static LAST_LOCAL_PORTAL_WARP_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn clear_driven_portal_exits() {
+    *DRIVEN_PORTALS.lock() = DrivenPortalState::default();
+    DRIVEN_MODS.lock().clear();
+}
+
+pub fn note_driven_key(vk: u16, is_down: bool) {
+    let mut mods = DRIVEN_MODS.lock();
+    if is_down {
+        if matches!(
+            vk,
+            0x5B | 0x5C | 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5 | 0x10 | 0xA0 | 0xA1
+        ) {
+            mods.insert(vk);
+        }
+    } else {
+        mods.remove(&vk);
+    }
+}
+
+fn driven_held_modifiers() -> Vec<&'static str> {
+    let mods = DRIVEN_MODS.lock();
+    let mut out = Vec::new();
+    if mods.contains(&0x5B) || mods.contains(&0x5C) {
+        out.push("Command");
+    }
+    if mods.contains(&0x11) || mods.contains(&0xA2) || mods.contains(&0xA3) {
+        out.push("Control");
+    }
+    if mods.contains(&0x12) || mods.contains(&0xA4) || mods.contains(&0xA5) {
+        out.push("Alt");
+    }
+    if mods.contains(&0x10) || mods.contains(&0xA0) || mods.contains(&0xA1) {
+        out.push("Shift");
+    }
+    out
+}
+
+/// Enumerate attached monitors in OS pointer coordinates (points on macOS, pixels on Windows/Linux).
+pub fn native_displays() -> Vec<crate::portals::Display> {
+    #[cfg(target_os = "macos")]
+    {
+        use macos_ffi::*;
+        let mut displays = [0u32; 16];
+        let mut count = 0u32;
+        // SAFETY: `displays` has capacity 16 and `count` receives the active count.
+        let err = unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) };
+        if err == 0 && count > 0 {
+            let main_id = unsafe { CGMainDisplayID() };
+            return displays[..count as usize]
+                .iter()
+                .enumerate()
+                .map(|(i, &did)| {
+                    let b = unsafe { CGDisplayBounds(did) };
+                    crate::portals::Display {
+                        id: did.to_string(),
+                        x: b.origin.x,
+                        y: b.origin.y,
+                        w: b.size.width,
+                        h: b.size.height,
+                        scale: 1.0,
+                        primary: did == main_id,
+                        name: format!("Display {}", i + 1),
+                    }
+                })
+                .collect();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        unsafe extern "system" fn cb(
+            hm: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let out = &mut *(lparam.0 as *mut Vec<crate::portals::Display>);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hm, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                let idx = out.len() + 1;
+                out.push(crate::portals::Display {
+                    id: format!("display-{}", out.len()),
+                    x: r.left as f64,
+                    y: r.top as f64,
+                    w: (r.right - r.left) as f64,
+                    h: (r.bottom - r.top) as f64,
+                    scale: 1.0,
+                    primary: (mi.dwFlags & 1) != 0,
+                    name: format!("Display {}", idx),
+                });
+            }
+            BOOL(1)
+        }
+        let mut out: Vec<crate::portals::Display> = Vec::new();
+        // SAFETY: `out` lives for the duration of the synchronous `EnumDisplayMonitors` call.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(cb),
+                LPARAM(&mut out as *mut _ as isize),
+            );
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let (vx, vy, vw, vh) = hook_engine::get_virtual_desktop_bounds();
+    if vw > 0 && vh > 0 {
+        vec![crate::portals::Display {
+            id: "display-0".to_string(),
+            x: vx as f64,
+            y: vy as f64,
+            w: vw as f64,
+            h: vh as f64,
+            scale: 1.0,
+            primary: true,
+            name: "Display 1".to_string(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn place_driven_take(
+    mine: &[crate::portals::Display],
+    portal_val: Option<&serde_json::Value>,
+    portal_returns: Option<&[crate::portals::PortalExit]>,
+    fallback_side: &str,
+    edge_at: f64,
+) -> Option<(i32, i32)> {
+    let now = now_millis();
+    if let Some(val) = portal_val {
+        if let Ok(payload) = serde_json::from_value::<crate::portals::PortalTakePayload>(val.clone())
+        {
+            let incoming_id = if payload.id.is_empty() {
+                None
+            } else {
+                Some(payload.id.clone())
+            };
+            let exits = if payload.returns.is_empty() {
+                vec![crate::portals::PortalExit {
+                    id: payload.id.clone(),
+                    target: payload.target.clone(),
+                    modifiers: Vec::new(),
+                }]
+            } else {
+                payload.returns.clone()
+            };
+            *DRIVEN_PORTALS.lock() = DrivenPortalState {
+                incoming_id,
+                incoming_offset: payload.offset.clamp(0.0, 1.0),
+                exits,
+                portal_only: true,
+                entered_ms: now,
+            };
+            DRIVEN_MODS.lock().clear();
+            if let Some((px, py)) =
+                crate::portals::entry_point(mine, &payload.target, payload.offset)
+            {
+                let ix = px.round() as i32;
+                let iy = py.round() as i32;
+                #[cfg(windows)]
+                NativeInputInjector::inject_cursor_absolute(ix, iy);
+                #[cfg(not(windows))]
+                NativeInputInjector::warp_cursor(ix, iy);
+                return Some((ix, iy));
+            }
+        }
+    }
+    if let Some(returns) = portal_returns {
+        *DRIVEN_PORTALS.lock() = DrivenPortalState {
+            incoming_id: None,
+            incoming_offset: 0.5,
+            exits: returns.to_vec(),
+            portal_only: false,
+            entered_ms: now,
+        };
+        DRIVEN_MODS.lock().clear();
+    } else {
+        clear_driven_portal_exits();
+    }
+    NativeInputInjector::place_cursor_at_entry_edge(fallback_side, edge_at)
+}
+
+fn is_pushing_side(side: &str, dx: f64, dy: f64) -> bool {
+    match side {
+        "left" => dx < -0.1,
+        "right" => dx > 0.1,
+        "top" => dy < -0.1,
+        "bottom" => dy > 0.1,
+        _ => false,
+    }
+}
+
+/// Evaluate whether a driven pointer move `(dx, dy)` at OS coordinate `pos_hint` (or tracked/live
+/// cursor position) crossed an armed return portal (`portal_returns` or `portal.returns`).
+/// Returns `(portal_only, Some(payload))` when a return portal fired.
+pub(crate) fn check_driven_portal_return_at(
+    state: &AppState,
+    dx: f64,
+    dy: f64,
+    pos: (f64, f64),
+    now_ms: u64,
+) -> (bool, Option<crate::portals::PortalHomePayload>) {
+    let driven = DRIVEN_PORTALS.lock().clone();
+    if driven.exits.is_empty() || now_ms.saturating_sub(driven.entered_ms) < 350 {
+        return (driven.portal_only, None);
+    }
+    let mut mine = state.local_displays();
+    if mine.is_empty() {
+        mine = native_displays();
+    }
+    if mine.is_empty() {
+        return (driven.portal_only, None);
+    }
+    let edges = crate::portals::pointer_edges(&mine, pos.0, pos.1, 2.5);
+    if edges.is_empty() {
+        return (driven.portal_only, None);
+    }
+    let held = driven_held_modifiers();
+    for (disp_id, side, offset) in &edges {
+        if !is_pushing_side(side, dx, dy) {
+            continue;
+        }
+        if let Some((_idx, id, portal_off)) =
+            crate::portals::match_return_portal(&driven.exits, disp_id, side, *offset, &held)
+        {
+            if !id.is_empty() {
+                return (
+                    driven.portal_only,
+                    Some(crate::portals::PortalHomePayload {
+                        id,
+                        offset: portal_off,
+                    }),
+                );
+            }
+        }
+    }
+    (driven.portal_only, None)
+}
+
+pub(crate) fn check_driven_portal_return(
+    state: &AppState,
+    dx: f64,
+    dy: f64,
+) -> (bool, Option<crate::portals::PortalHomePayload>) {
+    let pos = NativeInputInjector::cursor_position().or_else(|| {
+        let (cx, cy, _, _) = crate::mesh::chain::current_position()?;
+        let (vx, vy, _, _) = hook_engine::get_virtual_desktop_bounds();
+        Some((vx as f64 + cx, vy as f64 + cy))
+    });
+    let Some(pos) = pos else {
+        let portal_only = DRIVEN_PORTALS.lock().portal_only;
+        return (portal_only, None);
+    };
+    check_driven_portal_return_at(state, dx, dy, pos, now_millis())
+}
+
+pub fn return_to_driver_portal(
+    state: &AppState,
+    from_peer_id: &str,
+    payload: &crate::portals::PortalHomePayload,
+) -> bool {
+    let active = DRIVER_PORTAL.lock().take();
+    let rule = {
+        let s = state.inner.read();
+        s.kvm
+            .portals_by_peer
+            .get(from_peer_id)
+            .and_then(|list| list.iter().find(|r| r.id == payload.id).cloned())
+            .or_else(|| active.filter(|(p, r)| p == from_peer_id && r.id == payload.id).map(|(_, r)| r))
+    };
+    let Some(rule) = rule else {
+        return false;
+    };
+    let mine = {
+        let d = state.local_displays();
+        if d.is_empty() {
+            native_displays()
+        } else {
+            d
+        }
+    };
+    let mapped = crate::portals::map_offset(&rule.target, &rule.source, payload.offset)
+        .unwrap_or(0.5);
+    let Some((px, py)) = crate::portals::entry_point(&mine, &rule.source, mapped) else {
+        return false;
+    };
+    let ix = px.round() as i32;
+    let iy = py.round() as i32;
+    LAST_LOCAL_PORTAL_WARP_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+    reset_edge_dwell();
+    #[cfg(windows)]
+    NativeInputInjector::inject_cursor_absolute(ix, iy);
+    #[cfg(not(windows))]
+    NativeInputInjector::warp_cursor(ix, iy);
+    true
+}
+
+pub enum PortalCrossingOutcome {
+    Local { x: i32, y: i32 },
+    Remote,
+}
+
+fn send_handover_caps(net: &NetworkManager) {
+    crate::capsync::expect_handover();
+    if let Some(pkt) = crate::capsync::build_handover_packet() {
+        net.send_packet_sync(pkt);
+    }
+}
+
+/// Evaluate active remote and local cursor portals at `(x, y)` while in `"home"` mode.
+pub(crate) fn try_portal_crossing(
+    state: &AppState,
+    net: &NetworkManager,
+    app: &AppHandle,
+    x: f64,
+    y: f64,
+    held_mods: &[&str],
+    held_keys: &[&str],
+) -> Option<PortalCrossingOutcome> {
+    if !state.inner.read().kvm.portals_on {
+        return None;
+    }
+    let now = now_millis();
+    let last_warp = LAST_LOCAL_PORTAL_WARP_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last_warp) < 350 {
+        return None;
+    }
+
+    let mut mine = state.local_displays();
+    if mine.is_empty() {
+        mine = native_displays();
+        if !mine.is_empty() {
+            state.set_local_displays(mine.clone());
+        }
+    }
+    if mine.is_empty() {
+        return None;
+    }
+    let edges = crate::portals::pointer_edges(&mine, x, y, 2.0);
+    if edges.is_empty() {
+        return None;
+    }
+
+    // 1. Remote portals take priority over local wrap portals when matching.
+    let remote = state.active_remote_portals();
+    for (disp_id, side, offset) in &edges {
+        for (peer_id, rule) in &remote {
+            let slice = std::slice::from_ref(rule);
+            if let Some((matched, mapped)) = crate::portals::route_portal(
+                slice,
+                disp_id,
+                side,
+                *offset,
+                held_mods,
+                held_keys,
+            ) {
+                let theirs = state.peer_displays(peer_id);
+                let along = crate::portals::desktop_offset(&theirs, &matched.target, mapped)
+                    .unwrap_or(0.5);
+                if let Some(route) = state.begin_mesh_take(peer_id) {
+                    set_driving_side(&matched.target.side);
+                    *DRIVER_PORTAL.lock() = Some((peer_id.clone(), matched.clone()));
+                    note_edge_entry_fraction(along);
+                    let returns = state.portal_exits_for(peer_id);
+                    let portal_payload = crate::portals::PortalTakePayload {
+                        target: matched.target.clone(),
+                        offset: mapped,
+                        id: matched.id.clone(),
+                        returns,
+                    };
+                    let keyboard = state.inner.read().kvm.keyboard;
+                    let mut pkt = crate::mesh::take_packet(
+                        route,
+                        &matched.source.side,
+                        along,
+                        true,
+                        keyboard,
+                    );
+                    pkt.portal = serde_json::to_value(&portal_payload).ok();
+                    net.send_packet_to(peer_id, pkt);
+                    send_handover_caps(net);
+                    if state.peer_speaks_mesh(peer_id) {
+                        arm_take_timeout(state, app);
+                    } else {
+                        state.confirm_mesh_take(peer_id, route);
+                    }
+                    let snap = state.snapshot();
+                    let _ = app.emit("state-change", &snap);
+                    return Some(PortalCrossingOutcome::Remote);
+                }
+            }
+        }
+    }
+
+    // 2. Local portals between displays of this same computer (works without any remote peer).
+    let local_rules = state.active_local_portals();
+    for (disp_id, side, offset) in &edges {
+        if let Some((matched, mapped)) = crate::portals::route_portal(
+            &local_rules,
+            disp_id,
+            side,
+            *offset,
+            held_mods,
+            held_keys,
+        ) {
+            if let Some((tx, ty)) =
+                crate::portals::entry_point(&mine, &matched.target, mapped)
+            {
+                let ix = tx.round() as i32;
+                let iy = ty.round() as i32;
+                LAST_LOCAL_PORTAL_WARP_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+                reset_edge_dwell();
+                #[cfg(windows)]
+                NativeInputInjector::inject_cursor_absolute(ix, iy);
+                #[cfg(not(windows))]
+                NativeInputInjector::warp_cursor(ix, iy);
+                return Some(PortalCrossingOutcome::Local { x: ix, y: iy });
+            }
+        }
+    }
+
+    None
+}
+
 /// Ask `target` for the pointer, and come home again if it does not answer.
 ///
 /// One place sends a crossing, so all three platforms ask for the same thing in the same words.
@@ -786,11 +1276,15 @@ fn request_pointer(
 ) -> Option<u64> {
     let route = state.begin_mesh_take(target)?;
     set_driving_side(side);
+    *DRIVER_PORTAL.lock() = None;
     let keyboard = state.inner.read().kvm.keyboard;
-    net.send_packet_to(
-        target,
-        crate::mesh::take_packet(route, side, edge_at, mouse, keyboard),
-    );
+    let mut pkt = crate::mesh::take_packet(route, side, edge_at, mouse, keyboard);
+    let exits = state.portal_exits_for(target);
+    if !exits.is_empty() {
+        pkt.portal_returns = Some(exits);
+    }
+    net.send_packet_to(target, pkt);
+    send_handover_caps(net);
     // A device that accepts nothing — asleep, gone, or busy on its own desk — must not leave this
     // pointer on a screen that does not move. The answer normally arrives long before this fires.
     //
@@ -1677,6 +2171,7 @@ pub fn vk_to_x_keysym(vk: u16) -> Option<u32> {
         0x11 => Some(0xFFE3), // Control_L
         0x12 => Some(0xFFE9), // Alt_L
         0x14 => Some(0xFFE5), // Caps_Lock
+        0x90 => Some(0xFF7F), // Num_Lock
         0x1B => Some(0xFF1B), // Escape
         0x20 => Some(0x0020), // space
         0x21 => Some(0xFF55), // Page_Up
@@ -3536,7 +4031,9 @@ pub mod hook_engine {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, PostThreadMessageW,
         SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
@@ -4126,33 +4623,62 @@ pub mod hook_engine {
                     && state.inner.read().input == "driven"
                 {
                     log::info!("[KVM] Local mouse took control back from the other computer");
-                    // Read the handover route before giving it up: it is the answer the device
-                    // that was driving compares against, and clearing the role would lose it.
-                    let route = state.mesh_end_route();
-                    state.set_where_input("home");
-                    // Give up the mesh handover as well: the page stops saying "driven", and a
-                    // late packet from the device that was driving is no longer the person's input.
-                    state.mesh_local_takeover();
-                    super::clear_driving_side();
-                    refresh_view_now();
-                    crate::kvm::reset_pending_motion();
-                    crate::fileclip::reset();
                     NativeInputInjector::release_all_keys();
-                    // The pointer is standing on the seam the other computer left it
-                    // on. Touching the mouse there is not a push back across it.
-                    crate::kvm::reset_edge_dwell();
+                    crate::capsync::expect_handover();
+                    let home = super::release_to_home_state(state);
+                    refresh_view_now();
                     let new_snap = state.snapshot();
                     let _ = app.emit("state-change", &new_snap);
-                    let home = WireMessage {
-                        t: "kvm.home".to_string(),
-                        route: Some(route),
-                        v: Some(1),
-                        ..Default::default()
-                    };
                     net.send_packet_sync(home);
                 }
 
                 let cached_home = !view.driving && !view.driven;
+                if cached_home {
+                    let mut held_mods = Vec::new();
+                    unsafe {
+                        if (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+                        {
+                            held_mods.push("Command");
+                        }
+                        if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                            held_mods.push("Control");
+                        }
+                        if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                            held_mods.push("Alt");
+                        }
+                        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                            held_mods.push("Shift");
+                        }
+                    }
+                    if let Some(outcome) = super::try_portal_crossing(
+                        state,
+                        net,
+                        app,
+                        m.pt.x as f64,
+                        m.pt.y as f64,
+                        &held_mods,
+                        &[],
+                    ) {
+                        match outcome {
+                            super::PortalCrossingOutcome::Local { x, y } => {
+                                unsafe {
+                                    LAST_PT = POINT { x, y };
+                                }
+                                return LRESULT(1);
+                            }
+                            super::PortalCrossingOutcome::Remote => {
+                                refresh_view_now();
+                                let (park_x, park_y) = super::drive_park_point(vx, vy, vw, vh);
+                                park_cursor_now(park_x, park_y);
+                                unsafe {
+                                    LAST_PT = POINT { x: park_x, y: park_y };
+                                }
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
                 if cached_home && has_peer && sharing_enabled {
                     // The pointer has to rest on the edge before it hands over: a brush
                     // against it must not switch screens, and the person can make the
@@ -5127,28 +5653,11 @@ pub mod hook_engine {
                     here.y,
                     crate::kvm::injected_event_debug(event)
                 );
-                // Read the handover route before giving it up: it is the answer the device that
-                // was driving compares against, and clearing the role would lose it.
-                let route = state.mesh_end_route();
-                state.set_where_input("home");
-                // Give up the mesh handover as well: the page stops saying "driven", and a
-                // late packet from the device that was driving is no longer the person's input.
-                state.mesh_local_takeover();
-                super::clear_driving_side();
-                crate::kvm::reset_pending_motion();
-                crate::fileclip::reset();
                 NativeInputInjector::release_all_keys();
-                // The pointer is standing on the seam the other computer left it
-                // on. Touching the mouse there is not a push back across it.
-                super::reset_edge_dwell();
+                crate::capsync::expect_handover();
+                let home_msg = super::release_to_home_state(state);
                 let new_snap = state.snapshot();
                 let _ = app.emit("state-change", &new_snap);
-                let home_msg = WireMessage {
-                    t: "kvm.home".to_string(),
-                    route: Some(route),
-                    v: Some(1),
-                    ..Default::default()
-                };
                 net.send_packet_sync(home_msg);
                 set_cursor_hidden(false);
                 LAST_PT = here;
@@ -5158,6 +5667,60 @@ pub mod hook_engine {
 
             if suppressed_by_time {
                 return event;
+            }
+
+            if snap.input == "home" && !suppressed_by_time && is_move {
+                let pt = CGEventGetLocation(event);
+                if !at_injected_point {
+                    let flags = CGEventGetFlags(event);
+                    let mut held_mods = Vec::new();
+                    if (flags & kCGEventFlagMaskCommand) != 0 {
+                        held_mods.push("Command");
+                    }
+                    if (flags & kCGEventFlagMaskControl) != 0 {
+                        held_mods.push("Control");
+                    }
+                    if (flags & kCGEventFlagMaskAlternate) != 0 {
+                        held_mods.push("Alt");
+                    }
+                    if (flags & kCGEventFlagMaskShift) != 0 {
+                        held_mods.push("Shift");
+                    }
+                    if let Some(outcome) = super::try_portal_crossing(
+                        state,
+                        net,
+                        app,
+                        pt.x,
+                        pt.y,
+                        &held_mods,
+                        &[],
+                    ) {
+                        match outcome {
+                            super::PortalCrossingOutcome::Local { x, y } => {
+                                LAST_PT = CGPoint {
+                                    x: x as f64,
+                                    y: y as f64,
+                                };
+                                return std::ptr::null_mut();
+                            }
+                            super::PortalCrossingOutcome::Remote => {
+                                VIRTUAL_REMOTE_X = 0.0;
+                                VIRTUAL_REMOTE_Y = 0.0;
+                                let park_pt = {
+                                    let (park_x, park_y) =
+                                        super::drive_park_point(vx, vy, vw, vh);
+                                    CGPoint {
+                                        x: park_x as f64,
+                                        y: park_y as f64,
+                                    }
+                                };
+                                warp_quietly(park_pt.x, park_pt.y);
+                                LAST_PT = park_pt;
+                                return std::ptr::null_mut();
+                            }
+                        }
+                    }
+                }
             }
 
             if can_start_crossing(&snap.input, has_peer, sharing_enabled) {
@@ -5916,6 +6479,62 @@ fn run_linux_x11_capture_loop(
         let is_driven = snap.input == "driven";
 
         let sharing_enabled = snap.kvm.mouse && snap.kvm.linked && snap.kvm.drive_other && !snap.kvm_state.paused;
+
+        if snap.input == "home" {
+            let mut held_mods = Vec::new();
+            if (mask & (1 << 6)) != 0 {
+                held_mods.push("Command");
+            }
+            if (mask & CONTROL_MASK) != 0 {
+                held_mods.push("Control");
+            }
+            if (mask & (1 << 3)) != 0 {
+                held_mods.push("Alt");
+            }
+            if (mask & (1 << 0)) != 0 {
+                held_mods.push("Shift");
+            }
+            if let Some(outcome) = try_portal_crossing(
+                &state,
+                &network,
+                &app,
+                root_x as f64,
+                root_y as f64,
+                &held_mods,
+                &[],
+            ) {
+                match outcome {
+                    PortalCrossingOutcome::Local { x, y } => {
+                        last_x = x;
+                        last_y = y;
+                        prev_mask = mask;
+                        prev_keys = keys;
+                        continue;
+                    }
+                    PortalCrossingOutcome::Remote => {
+                        virtual_remote_x = 0.0;
+                        virtual_remote_y = 0.0;
+                        let (park_x, park_y) = drive_park_point(vx, vy, vw, vh);
+                        let _ = conn.warp_pointer(
+                            x11rb::NONE,
+                            root,
+                            0,
+                            0,
+                            0,
+                            0,
+                            park_x as i16,
+                            park_y as i16,
+                        );
+                        let _ = conn.flush();
+                        last_x = park_x;
+                        last_y = park_y;
+                        prev_mask = mask;
+                        prev_keys = keys;
+                        continue;
+                    }
+                }
+            }
+        }
 
         if can_start_crossing(&snap.input, has_peer, sharing_enabled) {
             // The pointer has to rest on the edge before it hands over, and the
@@ -7270,5 +7889,206 @@ mod tests {
             limiter.record_failure(InjectionErrorKind::MoveRelative),
             RateLimitAction::Log
         );
+    }
+
+    #[test]
+    fn driven_take_through_portal_carries_portal_payload_on_release() {
+        let _lock = TEST_MUTEX.lock();
+        let backend = Arc::new(RecordingBackend::new());
+        set_input_backend(Some(backend.clone()));
+
+        let state = AppState::new();
+        let displays = vec![crate::portals::Display {
+            id: "d1".to_string(),
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale: 1.0,
+            primary: true,
+            name: "Main".to_string(),
+        }];
+        state.set_local_displays(displays.clone());
+        {
+            let mut s = state.inner.write();
+            s.input = "driven".to_string();
+            s.kvm_state.mode = "driven".to_string();
+            s.mesh.role = "driven".to_string();
+            s.mesh.peer_route = 12;
+            s.mesh.partner = Some("peer-a".to_string());
+        }
+
+        let payload = serde_json::json!({
+            "id": "portal-top",
+            "target": { "display": "d1", "side": "right", "from": 0.0, "to": 1.0 },
+            "offset": 0.25,
+            "returns": []
+        });
+        let placed = place_driven_take(&displays, Some(&payload), None, "left", 0.5);
+        assert_eq!(placed, Some((1918, 270)));
+
+        // Releasing must preserve the incoming portal payload in `kvm.home` rather than wiping
+        // `DRIVEN_PORTALS` before `release_to_home_state` reads it.
+        let home = release_to_home_state(&state);
+        assert_eq!(home.route, Some(12));
+        let home_portal: crate::portals::PortalHomePayload =
+            serde_json::from_value(home.portal.expect("portal payload present")).unwrap();
+        assert_eq!(home_portal.id, "portal-top");
+        assert!((home_portal.offset - 0.25).abs() < 1e-9);
+        assert!(DRIVEN_PORTALS.lock().incoming_id.is_none());
+
+        set_input_backend(None);
+    }
+
+    #[test]
+    fn driven_portal_return_matches_exit_with_held_modifier_and_respects_grace() {
+        let _lock = TEST_MUTEX.lock();
+        let backend = Arc::new(RecordingBackend::new());
+        set_input_backend(Some(backend.clone()));
+
+        let state = AppState::new();
+        let displays = vec![crate::portals::Display {
+            id: "d1".to_string(),
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale: 1.0,
+            primary: true,
+            name: "Main".to_string(),
+        }];
+        state.set_local_displays(displays.clone());
+
+        let exits = vec![crate::portals::PortalExit {
+            id: "exit-left".to_string(),
+            target: crate::portals::PortalEndpoint {
+                display: "d1".to_string(),
+                side: "left".to_string(),
+                from: 0.2,
+                to: 0.8,
+            },
+            modifiers: vec!["Command".to_string()],
+        }];
+        place_driven_take(&displays, None, Some(&exits), "right", 0.5);
+        let entered_at = DRIVEN_PORTALS.lock().entered_ms;
+
+        // Without modifier held, pushing into left edge does not trigger a portal return.
+        let (portal_only, hit) = check_driven_portal_return_at(
+            &state,
+            -5.0,
+            0.0,
+            (1.0, 540.0),
+            entered_at + 500,
+        );
+        assert!(!portal_only);
+        assert!(hit.is_none());
+
+        // With Command held, inside the 350ms entry grace period it still suppresses bounce.
+        note_driven_key(0x5B, true);
+        let (_, early_hit) = check_driven_portal_return_at(
+            &state,
+            -5.0,
+            0.0,
+            (1.0, 540.0),
+            entered_at + 100,
+        );
+        assert!(early_hit.is_none());
+
+        // Past the grace period and pushing outward against the left edge, it matches!
+        let (_, matched) = check_driven_portal_return_at(
+            &state,
+            -5.0,
+            0.0,
+            (1.0, 540.0),
+            entered_at + 500,
+        );
+        let payload = matched.expect("should match armed exit portal");
+        assert_eq!(payload.id, "exit-left");
+        assert!((payload.offset - 0.5).abs() < 1e-6);
+
+        clear_driven_portal_exits();
+        set_input_backend(None);
+    }
+
+    #[test]
+    fn return_to_driver_portal_maps_offset_to_source_stretch() {
+        let _lock = TEST_MUTEX.lock();
+        let backend = Arc::new(RecordingBackend::new());
+        set_input_backend(Some(backend.clone()));
+
+        let state = AppState::new();
+        let mine = vec![crate::portals::Display {
+            id: "mac-1".to_string(),
+            x: 0.0,
+            y: 0.0,
+            w: 1600.0,
+            h: 1000.0,
+            scale: 1.0,
+            primary: true,
+            name: "Mac".to_string(),
+        }];
+        state.set_local_displays(mine);
+        state.add_client(crate::state::PeerInfo {
+            id: "pc-1".to_string(),
+            name: "PC".to_string(),
+            os: "win".to_string(),
+            address: Some("192.168.1.50".to_string()),
+            port: Some(47800),
+            last_seen: None,
+            invited: None,
+        });
+        state.set_peer_displays(
+            "pc-1",
+            vec![crate::portals::Display {
+                id: "1".to_string(),
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+                scale: 1.0,
+                primary: true,
+                name: "PC Main".to_string(),
+            }],
+        );
+        state
+            .set_portals(
+                "pc-1",
+                vec![crate::portals::PortalRule {
+                    id: "p1".to_string(),
+                    source: crate::portals::PortalEndpoint {
+                        display: "mac-1".to_string(),
+                        side: "left".to_string(),
+                        from: 0.0,
+                        to: 0.5,
+                    },
+                    target: crate::portals::PortalEndpoint {
+                        display: "1".to_string(),
+                        side: "right".to_string(),
+                        from: 0.0,
+                        to: 1.0,
+                    },
+                    modifiers: vec!["Command".to_string()],
+                    key: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let ok = return_to_driver_portal(
+            &state,
+            "pc-1",
+            &crate::portals::PortalHomePayload {
+                id: "p1".to_string(),
+                offset: 0.5,
+            },
+        );
+        assert!(ok);
+        // target 0.5 in [0, 1] maps to source 0.25 in [0, 0.5], i.e. y = 250 on mac-1 left edge (x = 2).
+        let events = backend.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedInputEvent::Warp { x: 2, y: 250, .. }
+        )));
+
+        set_input_backend(None);
     }
 }
