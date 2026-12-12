@@ -211,6 +211,7 @@ fn tap_lock_key(vk: u16) {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_led_reads_capslock_and_numlock_brightness() {
         let tmp = std::env::temp_dir().join(format!("glidedesk_capsync_{}", std::process::id()));

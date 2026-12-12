@@ -6621,7 +6621,7 @@ fn run_linux_x11_capture_loop(
                 log::info!("[KVM] Local mouse took control back from the other computer");
                 // The same release sequence the hotkeys use: route read before the role is
                 // cleared, role and handover ended, keys freed, seam re-armed.
-                network.send_packet_sync(release_to_home(state, app));
+                network.send_packet_sync(release_to_home(&state, app));
 
                 last_x = root_x;
                 last_y = root_y;
