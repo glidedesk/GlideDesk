@@ -150,9 +150,115 @@ impl GrpcServer {
 
     async fn run(self: Arc<Self>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let addr: SocketAddr = ([0, 0, 0, 0], self.port).into();
-        log::info!("[GrpcServer] Listening on {} (gRPC HTTP/2)", addr);
-        self.into_services().serve(addr).await?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let tls_cfg = Arc::new(self.tls_identity.server_config_h2()?);
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+        let state = self.state.clone();
+        log::info!("[GrpcServer] Listening on {} (gRPC HTTP/2 + TLS h2)", addr);
+
+        let (tx, rx) = mpsc::channel::<Result<GrpcIncomingStream, std::io::Error>>(64);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let (stream, peer_addr) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        log::warn!("[GrpcServer] Accept error: {}", e);
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let connect_info = tonic::transport::server::Connected::connect_info(&stream);
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                let tx = tx.clone();
+
+                tauri::async_runtime::spawn(async move {
+                    let mut peek = [0u8; 3];
+                    let is_tls = stream
+                        .peek(&mut peek)
+                        .await
+                        .map(|n| n >= 3 && peek[0] == 0x16 && peek[1] == 0x03)
+                        .unwrap_or(false);
+
+                    let allow_plaintext = state.inner.read().net.allow_plaintext;
+                    let inner = if is_tls {
+                        match acceptor.accept(stream).await {
+                            Ok(tls_s) => network::ServerStream::Tls(tls_s),
+                            Err(e) => {
+                                log::warn!("[GrpcServer] TLS handshake failed for {}: {}", peer_addr, e);
+                                return;
+                            }
+                        }
+                    } else if allow_plaintext {
+                        log::warn!(
+                            "[GrpcServer] INSECURE: Accepting plaintext HTTP/2 from {} (allow_plaintext=true)",
+                            peer_addr
+                        );
+                        network::ServerStream::Plain(stream)
+                    } else {
+                        log::warn!(
+                            "[GrpcServer] Refusing plaintext HTTP/2 from {} (TLS required)",
+                            peer_addr
+                        );
+                        return;
+                    };
+
+                    let _ = tx.send(Ok(GrpcIncomingStream { inner, connect_info })).await;
+                });
+            }
+        });
+
+        self.into_services()
+            .serve_with_incoming(ReceiverStream::new(rx))
+            .await?;
         Ok(())
+    }
+}
+
+struct GrpcIncomingStream {
+    inner: network::ServerStream,
+    connect_info: tonic::transport::server::TcpConnectInfo,
+}
+
+impl tonic::transport::server::Connected for GrpcIncomingStream {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.connect_info.clone()
+    }
+}
+
+impl tokio::io::AsyncRead for GrpcIncomingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for GrpcIncomingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
