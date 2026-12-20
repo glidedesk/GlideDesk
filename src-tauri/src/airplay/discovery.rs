@@ -15,6 +15,16 @@ pub const TXT_KEY_FEATURES: &str = "features";
 pub const TXT_KEY_FLAGS: &str = "flags";
 pub const TXT_KEY_DEVICE_ID: &str = "deviceid";
 
+fn parse_u64_hex(s: &str) -> Option<u64> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn parse_u32_hex(s: &str) -> Option<u32> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    u32::from_str_radix(s, 16).ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredService {
     pub name: String,
@@ -46,8 +56,8 @@ impl DiscoveredService {
     }
 
     pub fn to_airplay_device(&self) -> AirPlayDevice {
-        let features = self.txt.get(TXT_KEY_FEATURES).and_then(|v| v.parse::<u64>().ok());
-        let status_flags = self.txt.get(TXT_KEY_FLAGS).and_then(|v| v.parse::<u32>().ok());
+        let features = self.txt.get(TXT_KEY_FEATURES).and_then(|v| parse_u64_hex(v));
+        let status_flags = self.txt.get(TXT_KEY_FLAGS).and_then(|v| parse_u32_hex(v));
         let (supports_video, supports_audio, supports_encrypted) =
             parse_capabilities(features);
 
