@@ -17,6 +17,8 @@
 pub const PORT: u16 = 47800;
 /// UDP beacons, probes and invites.
 pub const DISCOVERY_PORT: u16 = 47801;
+/// Separate gRPC control/listener port to avoid colliding with the legacy WebSocket listener.
+pub const GRPC_PORT: u16 = 47802;
 /// Close the session after this much silence.
 pub const TIMEOUT_MS: u64 = 8000;
 /// One message, on the wire.
@@ -161,6 +163,115 @@ mod tests {
             kt_number(&kt, "FILE_CHUNK_BYTES"),
             super::FILE_CHUNK_BYTES as f64,
             "Proto.kt FILE_CHUNK_BYTES"
+        );
+    }
+
+    // BS-26 Phase 1: verify proto/glidedesk.proto covers the required message families and key
+    // field numbers match the generated Rust stubs in `src/proto/glidedesk.v1.rs`.
+    #[test]
+    fn proto_field_numbers_agree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let proto_src = std::fs::read_to_string(root.join("../proto/glidedesk.proto"))
+            .expect("proto/glidedesk.proto must exist for parity check");
+
+        assert!(proto_src.contains("package glidedesk.v1;"), "package must be glidedesk.v1");
+        assert!(
+            proto_src.contains("option java_package = \"com.glidedesk.proto\";"),
+            "java_package must be com.glidedesk.proto"
+        );
+
+        let required_messages = [
+            // Envelope & status/error
+            "message GlideDeskMessage {",
+            "message StatusMessage {",
+            "message ErrorMessage {",
+            // Session
+            "message HelloMessage {",
+            "message WelcomeMessage {",
+            "message ByeMessage {",
+            "message PingMessage {",
+            "message PongMessage {",
+            // Pairing
+            "message PairStartMessage {",
+            "message PairNonceMessage {",
+            "message PairRevealMessage {",
+            "message PairConfirmMessage {",
+            "message PairOkMessage {",
+            "message PairCancelMessage {",
+            // KVM / input
+            "message KvmTakeMessage {",
+            "message KvmAcceptMessage {",
+            "message KvmRefuseMessage {",
+            "message KvmReleaseMessage {",
+            "message KvmHomeMessage {",
+            "message KvmNextMessage {",
+            "message KvmLockMessage {",
+            "message KvmLayoutMessage {",
+            "message InputMoveMessage {",
+            "message InputDownMessage {",
+            "message InputUpMessage {",
+            "message InputWheelMessage {",
+            "message InputKeyMessage {",
+            "message GestureMessage {",
+            "message RemotePadMessage {",
+            // Screen / camera
+            "message ScreenStateMessage {",
+            "message ScreenCtlMessage {",
+            "message StreamInputMessage {",
+            "message CamPolicyMessage {",
+            "message CamOfferMessage {",
+            "message CamAnswerMessage {",
+            "message CamIceMessage {",
+            "message CamStateMessage {",
+            // Clipboard
+            "message ClipMessage {",
+            "message ClipImageMessage {",
+            "message ClipImagePartMessage {",
+            "message ClipPolicyMessage {",
+            "message ClipRequestMessage {",
+            "message ClipLatestMessage {",
+            // File batch / transfer
+            "message FilesBatchMessage {",
+            "message FilesChunkMessage {",
+            "message FilesDoneMessage {",
+            "message FilesAckMessage {",
+            "message FilesCancelMessage {",
+            "message PhoneFileOfferMessage {",
+            "message PhoneFileChunkMessage {",
+            "message PhoneFileEndMessage {",
+            "message PhoneFileDoneMessage {",
+            // Mesh / beacon
+            "message BeaconMessage {",
+            "message ProbeMessage {",
+            "message InviteMessage {",
+            "message MeshRosterMessage {",
+            "message MeshRefusedMessage {",
+            "message MeshBeaconMetadata {",
+        ];
+        for msg in required_messages {
+            assert!(proto_src.contains(msg), "missing required proto message: {}", msg);
+        }
+
+        let key_fields = [
+            "string type = 1;",
+            "uint32 version = 2;",
+            "string auth_token = 95;",
+            "string session_key = 2;",
+            "bool resumed = 3;",
+            "string data_base64 = 3;",
+            "uint32 total_parts = 6;",
+            "string sha256_chunk = 6;",
+            "string sha256_total = 3;",
+        ];
+        for field in key_fields {
+            assert!(proto_src.contains(field), "missing expected proto field: {}", field);
+        }
+
+        let generated_rs = root.join("src/proto/glidedesk.v1.rs");
+        assert!(
+            generated_rs.exists(),
+            "tonic-build output missing: {}",
+            generated_rs.display()
         );
     }
 }

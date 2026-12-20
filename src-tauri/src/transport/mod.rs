@@ -6,6 +6,9 @@ pub mod route;
 pub mod tls;
 pub mod transfer;
 pub mod wifi;
+pub mod grpc_server;
+pub mod grpc_client;
+pub mod grpc_auth;
 
 pub use route::{RouteCandidate, RouteMode, RoutePicker, SelectedRoute};
 pub use tls::{LocalTlsIdentity, PinnedCertVerifier, format_beam_auth_token};

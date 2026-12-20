@@ -1760,17 +1760,20 @@ impl MeshServer {
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                log::error!("[MeshServer] TCP port {} is already in use (is GlideDesk or another instance running?).", self.port);
-                let _ = self.app.emit("port-conflict", serde_json::json!({
-                    "port": self.port,
-                    "protocol": "tcp",
-                    "message": format!("TCP Port {} is already in use (e.g. GlideDesk is active). Please close the conflicting application.", self.port),
-                }));
+                log::error!("[MeshServer] TCP port {} is already in use", self.port);
                 return Err(e.into());
             }
             Err(e) => return Err(e.into()),
         };
         log::info!("[MeshServer] WebSocket server listening on {}", addr);
+
+        // Legacy WebSocket path: only advertise http/1.1 so clients negotiate ws.
+        let server_cfg = {
+            let mut cfg = self.tls_identity.server_config()?;
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_cfg));
 
         while let Ok((stream, peer_addr)) = listener.accept().await {
             stream.set_nodelay(true).ok();
@@ -1782,9 +1785,10 @@ impl MeshServer {
             let pending_pair = Arc::clone(&self.pending_pair);
             let tls_identity = Arc::clone(&self.tls_identity);
             let port = self.port;
+            let acceptor = Arc::clone(&acceptor);
 
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = Self::handle_session(stream, peer_addr, app, state, local_id, local_name, port, active_clients, pending_pair, tls_identity).await {
+                if let Err(e) = Self::handle_session(stream, peer_addr, app, state, local_id, local_name, port, active_clients, pending_pair, tls_identity, acceptor).await {
                     log::info!("[MeshServer] Peer {} disconnected: {}", peer_addr, e);
                 }
             });
@@ -1804,6 +1808,7 @@ impl MeshServer {
         active_clients: Arc<RwLock<HashMap<String, ActiveClientSession>>>,
         pending_pair: Arc<RwLock<Option<PendingPairSession>>>,
         tls_identity: Arc<crate::transport::tls::LocalTlsIdentity>,
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stream.set_nodelay(true).ok();
         let mut peek_buf = [0u8; 3];
@@ -1815,20 +1820,15 @@ impl MeshServer {
 
         let allow_plaintext = state.inner.read().net.allow_plaintext;
         let server_stream = if is_tls {
-            if let Ok(srv_cfg) = tls_identity.server_config() {
-                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
-                match acceptor.accept(stream).await {
-                    Ok(tls_s) => {
-                        log::info!("[MeshServer] Accepted encrypted TLS session from {}", peer_addr);
-                        ServerStream::Tls(tls_s)
-                    }
-                    Err(e) => {
-                        log::warn!("[MeshServer] TLS handshake failed for {}: {}", peer_addr, e);
-                        return Err(e.into());
-                    }
+            match acceptor.accept(stream).await {
+                Ok(tls_s) => {
+                    log::info!("[MeshServer] Accepted encrypted TLS session from {}", peer_addr);
+                    ServerStream::Tls(tls_s)
                 }
-            } else {
-                return Err("Failed to create TLS server config".into());
+                Err(e) => {
+                    log::warn!("[MeshServer] TLS handshake failed for {}: {}", peer_addr, e);
+                    return Err(e.into());
+                }
             }
         } else if allow_plaintext {
             log::warn!(
@@ -5281,7 +5281,7 @@ impl NetworkManager {
         *self.discovery.write() = Some(Arc::clone(&discovery));
         discovery.start();
 
-        // 2. Start WebSocket server
+        // 2. Start WebSocket mesh server on DEFAULT_PORT.
         let server = Arc::new(MeshServer::new(
             self.app.clone(),
             self.state.clone(),
@@ -5293,6 +5293,24 @@ impl NetworkManager {
             Arc::clone(&self.tls_identity),
         ));
         server.start();
+
+        // BS-27: start gRPC server on DEFAULT_PORT+2 so HTTP/2 and WebSocket can coexist
+        // without ALPN multiplexing on the same socket.
+        let grpc = Arc::new(crate::transport::grpc_server::GrpcServer::new(
+            self.app.clone(),
+            self.state.clone(),
+            Arc::clone(&self.tls_identity),
+            DEFAULT_PORT + 2,
+            self.local_id.clone(),
+            self.local_name.clone(),
+            Arc::clone(&self.active_clients),
+            Arc::clone(&self.pending_pair),
+        ));
+        grpc.start();
+        log::info!(
+            "[Net] Started gRPC server on {}",
+            SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT + 2))
+        );
     }
 
     pub async fn refresh_discovery(&self) {

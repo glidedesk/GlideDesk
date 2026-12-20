@@ -4,6 +4,21 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransportKind {
+    Grpc,
+    WebSocket,
+}
+
+pub fn select_transport(state: &crate::state::AppState, peer_supports_grpc: bool) -> TransportKind {
+    let s = state.inner.read();
+    if s.net.grpc_only || (s.net.grpc_preferred && peer_supports_grpc) {
+        TransportKind::Grpc
+    } else {
+        TransportKind::WebSocket
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteMode {
     #[serde(rename = "directTCP")]
     DirectTcp,
@@ -311,5 +326,18 @@ mod tests {
         let selected = select_route_for_peer(None, &app_state, &phone_mgr);
         assert_eq!(selected.mode, RouteMode::HttpChunked);
         assert_eq!(selected.endpoint, "ws://127.0.0.1:47800");
+    }
+
+    #[test]
+    fn test_select_transport_grpc_and_fallback() {
+        let app_state = crate::state::AppState::new();
+        assert_eq!(select_transport(&app_state, true), TransportKind::Grpc);
+        assert_eq!(select_transport(&app_state, false), TransportKind::WebSocket);
+
+        {
+            let mut s = app_state.inner.write();
+            s.net.grpc_only = true;
+        }
+        assert_eq!(select_transport(&app_state, false), TransportKind::Grpc);
     }
 }

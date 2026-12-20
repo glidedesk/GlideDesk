@@ -15,8 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::ShellExt;
 
 #[tauri::command]
-pub fn get_state(state: State<'_, AppState>) -> FullState {
-    state.snapshot()
+pub async fn get_state(state: State<'_, AppState>) -> Result<FullState, String> {
+    Ok(state.snapshot())
 }
 
 #[tauri::command]

@@ -1,0 +1,1453 @@
+syntax = "proto3";
+package glidedesk.v1;
+
+option java_multiple_files = true;
+option java_package = "com.glidedesk.proto";
+
+// kotlin_package is set via the protoc-gen-kotlin plugin block in
+// android/app/build.gradle.kts, not as a proto option.
+
+// ── Common ─────────────────────────────────────────────────────────────────
+
+message GlideDeskMessage {
+  string type = 1;
+  uint32 version = 2;
+  string id = 3;
+  string name = 4;
+  string os = 5;
+  uint32 port = 6;
+  string role = 7;
+  string fingerprint = 8;
+  string token = 9;
+  bool mesh = 10;
+  string origin = 11;
+  uint64 sequence = 12;
+  repeated string direct_links = 13;
+  uint32 hop_count = 14;
+  string target = 15;
+  uint64 route = 16;
+  string to = 17;
+  bool mouse = 18;
+  bool keyboard = 19;
+  string via = 20;
+  uint64 reckoner = 21;
+  string why = 22;
+  repeated string peers = 23;
+  repeated RosterMember members = 24;
+  float dx = 25;
+  float dy = 26;
+  int32 button = 27;
+  string key = 28;
+  string code = 29;
+  uint32 vk = 30;
+  uint32 mods = 31;
+  double edge_at = 32;
+  double screen_w = 33;
+  double screen_h = 34;
+  bool smooth = 35;
+  string text = 36;
+  string error_msg = 37;
+  uint64 timestamp = 38;
+  string png_base64 = 39;
+  uint32 image_width = 40;
+  uint32 image_height = 41;
+  uint32 image_bytes = 42;
+  uint32 image_parts = 43;
+  bool image_shot = 44;
+  string title = 45;
+  string subtitle = 46;
+  string body = 47;
+  bool accept = 48;
+  repeated string macs = 49;
+  string address = 50;
+  string user = 51;
+  string ssh_key = 52;
+  string action = 53;
+  uint64 position = 54;
+  string message = 55;
+  bytes payload = 56;
+  string fingerprint_raw = 57;
+  string batch_id = 58;
+  string file_id = 59;
+  string rel_path = 60;
+  string drop_reason = 61;
+  string sha256 = 62;
+  uint64 file_size = 63;
+  uint64 offset = 64;
+  uint64 length = 65;
+  uint64 total_bytes = 66;
+  uint64 seq = 67;
+  uint32 index = 68;
+  uint32 count = 69;
+  bool ok = 70;
+  string error_detail = 71;
+  string code_type = 72;
+  string input_method = 73;
+  string sha256_chunk = 74;
+  string sha256_total = 75;
+  string secret = 76;
+  string shared_folder_name = 77;
+  string session_key = 78;
+  bool resumed = 79;
+  string extra = 80;
+  string mesh_role = 81;
+  string mesh_os = 82;
+  bool fx_supported = 83;
+  bool fx_plain = 84;
+  uint32 beacon_interval_ms = 85;
+  uint32 beacon_duration_ms = 86;
+  int32 beacon_rssi = 87;
+  string ble_adapter = 88;
+  string ble_device = 89;
+  bool ble_enabled = 90;
+  bool opens = 91;
+  bool paused = 92;
+  string pause_reason = 93;
+  map<string, string> metadata = 94;
+  string auth_token = 95;
+}
+
+message RosterMember {
+  string id = 1;
+  string name = 2;
+  string os = 3;
+}
+
+message StatusMessage {
+  string code = 1;
+  string detail = 2;
+}
+
+message ErrorMessage {
+  string code = 1;
+  string message = 2;
+}
+
+// ── Session ────────────────────────────────────────────────────────────────
+
+message HelloMessage {
+  uint32 version = 1;
+  string session_key = 2;
+  bool resume = 3;
+  bool fx = 4;
+  bool fx_plain = 5;
+}
+
+message WelcomeMessage {
+  uint32 version = 1;
+  string session_key = 2;
+  bool resumed = 3;
+}
+
+message ByeMessage {}
+
+message PingMessage {
+  uint64 nonce = 1;
+}
+
+message PongMessage {
+  uint64 nonce = 1;
+}
+
+// ── Pairing ────────────────────────────────────────────────────────────────
+
+message PairStartMessage {
+  string code = 1;
+}
+
+message PairNonceMessage {
+  string nonce_hex = 1;
+}
+
+message PairRevealMessage {
+  string nonce_hex = 1;
+  string commit_hex = 2;
+  string fingerprint = 3;
+  string name = 4;
+  string os = 5;
+}
+
+message PairConfirmMessage {
+  bool accept = 1;
+}
+
+message PairOkMessage {
+  string token = 1;
+  string mac_id = 2;
+  string mac_name = 3;
+  string os = 4;
+}
+
+message PairCancelMessage {
+  string reason = 1;
+}
+
+// ── KVM / Input ─────────────────────────────────────────────────────────────
+
+message KvmTakeMessage {
+  bool mouse = 1;
+  bool keyboard = 2;
+  string via = 3;
+  double edge_at = 4;
+}
+
+message KvmAcceptMessage {}
+
+message KvmRefuseMessage {
+  string why = 1;
+}
+
+message KvmReleaseMessage {}
+message KvmHomeMessage {}
+
+message KvmNextMessage {
+  string route = 1;
+  string to = 2;
+  double offset = 3;
+}
+
+message KvmLockMessage {
+  bool on = 1;
+}
+
+message KvmLayoutMessage {
+  string side = 1;
+  double along = 2;
+  double screen_w = 3;
+  double screen_h = 4;
+}
+
+message KvmDisplaysMessage {
+  repeated DisplayInfo displays = 1;
+}
+
+message KvmIdentifyMessage {
+  string tag = 1;
+}
+
+message KvmCapsMessage {
+  bool on = 1;
+  bool num_lock = 2;
+}
+
+message InputMoveMessage {
+  double dx = 1;
+  double dy = 2;
+  bool smooth = 3;
+}
+
+message InputDownMessage {
+  int32 button = 1;
+}
+
+message InputUpMessage {
+  int32 button = 1;
+}
+
+message InputWheelMessage {
+  double dx = 1;
+  double dy = 2;
+}
+
+message InputKeyMessage {
+  bool down = 1;
+  string code = 2;
+  uint32 vk = 3;
+  string key_char = 4;
+  string layout_char = 5;
+  string input_method = 6;
+  uint32 mods = 7;
+}
+
+message GestureMessage {
+  string gesture = 1;
+  double value = 2;
+  string phase = 3;
+}
+
+message RemotePadMessage {
+  uint32 buttons = 1;
+  float lx = 2;
+  float ly = 3;
+  float rx = 4;
+  float ry = 5;
+  float lt = 6;
+  float rt = 7;
+}
+
+message DisplayInfo {
+  string id = 1;
+  string name = 2;
+  double x = 3;
+  double y = 4;
+  double width = 5;
+  double height = 6;
+  double scale_factor = 7;
+  bool primary = 8;
+}
+
+// ── Screen / Camera ─────────────────────────────────────────────────────────
+
+message ScreenStateMessage {
+  bool on = 1;
+  string mode = 2;
+  bool remote = 3;
+  repeated DisplayInfo modes = 4;
+}
+
+message ScreenCtlMessage {
+  bool share = 1;
+  string mode = 2;
+  bool close = 3;
+}
+
+message StreamInputMessage {
+  bool on = 1;
+}
+
+message CamPolicyMessage {
+  bool share = 1;
+}
+
+message CamOpenMessage {}
+message CamCloseMessage {}
+
+message CamOfferMessage {
+  string sdp = 1;
+}
+
+message CamAnswerMessage {
+  string sdp = 1;
+}
+
+message CamIceMessage {
+  string from = 1;
+  string candidate = 2;
+}
+
+message CamStateMessage {
+  string status = 1;
+  string error = 2;
+}
+
+// ── Clipboard ──────────────────────────────────────────────────────────────
+
+message ClipMessage {
+  string text = 1;
+  uint64 timestamp = 2;
+  string origin = 3;
+  string kind = 4;
+}
+
+message ClipImageMessage {
+  string id = 1;
+  uint64 timestamp = 2;
+  string origin = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 total_parts = 6;
+  bool shot = 7;
+}
+
+message ClipImagePartMessage {
+  string id = 1;
+  uint32 index = 2;
+  string data_base64 = 3;
+}
+
+message ClipPolicyMessage {
+  bool accept = 1;
+  bool images = 2;
+}
+
+message ClipRequestMessage {}
+message ClipboardShareMessage {
+  bool on = 1;
+}
+
+message FileClipOfferMessage {
+  string id = 1;
+  string name = 2;
+  uint64 size = 3;
+  repeated FileItem items = 4;
+  uint64 total_bytes = 5;
+  string drop_reason = 6;
+  bool cont = 7;
+}
+
+message FileClipPasteMessage {
+  string id = 1;
+}
+
+message FileClipGoneMessage {
+  string id = 1;
+}
+
+message FileClipKeyMessage {
+  string action = 1;
+}
+
+message ClipLatestMessage {
+  uint64 timestamp = 1;
+  string origin = 2;
+  string kind = 3;
+}
+
+// ── Files ──────────────────────────────────────────────────────────────────
+
+message FileItem {
+  string file_id = 1;
+  string name = 2;
+  uint64 size = 3;
+  string sha256 = 4;
+  string rel_path = 5;
+  uint32 index = 6;
+  uint32 count = 7;
+  uint64 bytes_transferred = 8;
+}
+
+message FilesBatchMessage {
+  string batch_id = 1;
+  repeated FileItem batch_files = 2;
+  uint64 total_bytes = 3;
+  repeated string file_names = 4;
+  string target = 5;
+  repeated string direct_links = 6;
+}
+
+message FilesChunkMessage {
+  string batch_id = 1;
+  string file_id = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+  bytes data = 5;
+  string sha256_chunk = 6;
+  string target = 7;
+  repeated string direct_links = 8;
+}
+
+message FilesDoneMessage {
+  string batch_id = 1;
+  string file_id = 2;
+  string sha256_total = 3;
+  string target = 4;
+  repeated string direct_links = 5;
+  string path = 6;
+  string error_detail = 7;
+}
+
+message FilesAckMessage {
+  string batch_id = 1;
+  string file_id = 2;
+  uint64 offset = 3;
+}
+
+message FilesCancelMessage {
+  string batch_id = 1;
+  bool pause = 2;
+}
+
+message FilesFolderMessage {
+  string path = 1;
+  repeated FileItem items = 2;
+}
+
+// ── Phone Files (file.*) ────────────────────────────────────────────────────
+
+message PhoneFileOfferMessage {
+  string id = 1;
+  string name = 2;
+  uint64 size = 3;
+  string drop = 4;
+  string batch = 5;
+  string rel_path = 6;
+  uint32 index = 7;
+  uint32 count = 8;
+  uint64 bytes_transferred = 9;
+  bool cont = 10;
+}
+
+message PhoneFileAcceptMessage {
+  string id = 1;
+}
+
+message PhoneFileRefuseMessage {
+  string id = 1;
+  string why = 2;
+}
+
+message PhoneFileChunkMessage {
+  string id = 1;
+  uint64 seq = 2;
+  bytes data = 3;
+}
+
+message PhoneFileEndMessage {
+  string id = 1;
+  string sha256 = 2;
+}
+
+message PhoneFileDoneMessage {
+  string id = 1;
+  bool ok = 2;
+  string path = 3;
+  string error_detail = 4;
+}
+
+message PhoneFileCancelMessage {
+  string id = 1;
+  bool pause = 2;
+}
+
+message PhoneFilePullMessage {
+  string id = 1;
+  bool failed = 2;
+}
+
+// ── Notifications / Sound ───────────────────────────────────────────────────
+
+message NotifMessage {
+  string id = 1;
+  string app = 2;
+  string app_name = 3;
+  string title = 4;
+  string subtitle = 5;
+  string body = 6;
+  uint64 timestamp = 7;
+}
+
+message NotifPolicyMessage {
+  bool accept = 1;
+}
+
+message NotifReplyMessage {
+  string id = 1;
+  string text = 2;
+}
+
+message AudioPolicyMessage {
+  bool accept = 1;
+}
+
+message MediaAudioMessage {
+  string codec = 1;
+  bytes data = 2;
+}
+
+message MediaScreenMessage {
+  string source = 1;
+  bytes data = 2;
+  uint64 pts = 3;
+}
+
+// ── Apps / Terminal ─────────────────────────────────────────────────────────
+
+message AppsWantMessage {}
+
+message AppsListMessage {
+  bool apps = 1;
+}
+
+message AppsResultMessage {
+  repeated AppInfo apps = 1;
+  repeated WindowInfo windows = 2;
+}
+
+message AppLaunchMessage {
+  string name = 1;
+  string id = 2;
+}
+
+message AppLaunchedMessage {
+  string id = 1;
+  bool ok = 2;
+  string error_detail = 3;
+}
+
+message AppFocusMessage {
+  string window_id = 1;
+}
+
+message AppCloseMessage {
+  string window_id = 1;
+}
+
+message TerminalKeyMessage {
+  uint32 vk = 1;
+  bool down = 2;
+  bool extended = 3;
+}
+
+message TerminalOkMessage {
+  bool ok = 1;
+}
+
+message AppInfo {
+  string id = 1;
+  string name = 2;
+  string icon_base64 = 3;
+}
+
+message WindowInfo {
+  string window_id = 1;
+  string id = 2;
+  string title = 3;
+  double x = 4;
+  double y = 5;
+  double width = 6;
+  double height = 7;
+  double scale = 8;
+  bool popup = 9;
+  string owner = 10;
+}
+
+// ── ReZume / Chat ───────────────────────────────────────────────────────────
+
+message RzPolicyMessage {
+  bool on = 1;
+}
+
+message RzOfferMessage {
+  string id = 1;
+  string title = 2;
+  string app = 3;
+  bytes thumbnail = 4;
+}
+
+message RzClearMessage {
+  string id = 1;
+}
+
+message RzTakeMessage {
+  string id = 1;
+}
+
+message RzDoneMessage {
+  string id = 1;
+  bool ok = 2;
+}
+
+message ChatConvMessage {
+  string id = 1;
+  repeated ChatMessage messages = 2;
+}
+
+message ChatWantMessage {
+  string id = 1;
+}
+
+message ChatMessage {
+  string id = 1;
+  string sender = 2;
+  string text = 3;
+  uint64 timestamp = 4;
+}
+
+// ── Windows / Gamepad ───────────────────────────────────────────────────────
+
+message WindowHandoffOffer {
+  string window_id = 1;
+  string title = 2;
+  double x = 3;
+  double y = 4;
+  double width = 5;
+  double height = 6;
+}
+
+message WindowHandoffReturn {
+  string window_id = 1;
+}
+
+message GamepadEventMessage {
+  uint32 button = 1;
+  bool pressed = 2;
+}
+
+// ── Wake ────────────────────────────────────────────────────────────────────
+
+message WolInfoMessage {
+  repeated string macs = 1;
+  string address = 2;
+}
+
+// ── Phone Hub (Calls / Messages / Media / FS / Contacts) ─────────────────────
+
+message HubPolicyMessage {
+  bool calls = 1;
+  bool messages = 2;
+  bool media = 3;
+  bool files = 4;
+  bool bt = 5;
+}
+
+message HubStateMessage {
+  StatusMessage calls = 1;
+  StatusMessage messages = 2;
+  StatusMessage media = 3;
+  StatusMessage files = 4;
+  BluetoothInfo bt = 5;
+  bool opens = 6;
+}
+
+message BluetoothInfo {
+  string name = 1;
+  bool bonded = 2;
+  bool le = 3;
+  bool bonding = 4;
+  bool forget = 5;
+  bool allowed = 6;
+  string radio = 7;
+}
+
+message HubAskMessage {
+  string what = 1;
+}
+
+message HubSetMessage {
+  string what = 1;
+  bool on = 2;
+}
+
+message HubBtMessage {
+  string address = 1;
+  bool unpair = 2;
+}
+
+message CallStateMessage {
+  string state = 1;
+  string number = 2;
+  string name = 3;
+  bytes photo = 4;
+  string direction = 5;
+  uint64 since = 6;
+}
+
+message CallDoMessage {
+  string action = 1;
+  string number = 2;
+  bool on = 3;
+}
+
+message CallDoneMessage {
+  string action = 1;
+  bool ok = 2;
+  string error_detail = 3;
+}
+
+message CallLogMessage {
+  uint32 count = 1;
+  repeated CallLogItem items = 2;
+}
+
+message CallLogItem {
+  string number = 1;
+  string name = 2;
+  string type = 3;
+  uint64 at = 4;
+  uint64 duration = 5;
+}
+
+message ContactsMessage {
+  string query = 1;
+  uint32 limit = 2;
+  repeated ContactItem items = 3;
+}
+
+message ContactItem {
+  string name = 1;
+  repeated PhoneNumber numbers = 2;
+}
+
+message PhoneNumber {
+  string number = 1;
+  string label = 2;
+}
+
+message SmsThreadsMessage {
+  uint32 limit = 1;
+  repeated SmsThread items = 2;
+}
+
+message SmsThread {
+  string id = 1;
+  repeated string addresses = 2;
+  string name = 3;
+  string snippet = 4;
+  uint64 at = 5;
+  uint32 unread = 6;
+  bool out = 7;
+}
+
+message SmsThreadMessage {
+  string id = 1;
+  string before = 2;
+  uint32 limit = 3;
+  repeated SmsMessage items = 4;
+  bool more = 5;
+}
+
+message SmsMessage {
+  string id = 1;
+  string body = 2;
+  uint64 at = 3;
+  bool out = 4;
+  string from = 5;
+  string status = 6;
+  repeated string parts = 7;
+}
+
+message SmsSendMessage {
+  string to = 1;
+  string body = 2;
+  string ref = 3;
+}
+
+message SmsSentMessage {
+  string ref = 1;
+  bool ok = 2;
+  string error_detail = 3;
+}
+
+message SmsNewMessage {
+  string thread = 1;
+  string summary = 2;
+  string message = 3;
+}
+
+message MediaListMessage {
+  string kind = 1;
+  string before = 2;
+  uint32 limit = 3;
+  repeated MediaItem items = 4;
+  bool more = 5;
+}
+
+message MediaItem {
+  string id = 1;
+  bool video = 2;
+  uint64 at = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint64 size = 6;
+  string name = 7;
+  uint64 duration = 8;
+  string album = 9;
+}
+
+message MediaThumbMessage {
+  repeated string ids = 1;
+}
+
+message MediaViewMessage {
+  string id = 1;
+  bytes data = 2;
+}
+
+message MediaSaveMessage {
+  repeated string ids = 1;
+}
+
+message MediaDeleteMessage {
+  repeated string ids = 1;
+}
+
+// ── Phone FS ────────────────────────────────────────────────────────────────
+
+message FsListMessage {
+  string path = 1;
+  bool hidden = 2;
+}
+
+message FsDoMessage {
+  string action = 1;
+  string path = 2;
+  string name = 3;
+  repeated string paths = 4;
+  string ref = 5;
+}
+
+message FsDoneMessage {
+  string ref = 1;
+  bool ok = 2;
+  string error_detail = 3;
+  string path = 4;
+}
+
+message FsSaveMessage {
+  repeated string paths = 1;
+}
+
+message FsExpectMessage {
+  string batch = 1;
+  string path = 2;
+}
+
+message FsListItem {
+  string name = 1;
+  bool dir = 2;
+  uint64 size = 3;
+  uint64 at = 4;
+  uint32 items = 5;
+  bool free = 6;
+  bool total = 7;
+  string error_detail = 8;
+}
+
+// ── Shared Folders ─────────────────────────────────────────────────────────
+
+message ShareOfferMessage {
+  bool on = 1;
+  uint32 port = 2;
+  string secret = 3;
+  string name = 4;
+}
+
+message ShareHostMessage {
+  bool on = 1;
+  uint32 port = 2;
+  string token = 3;
+  string name = 4;
+}
+
+message ShareSetMessage {
+  bool serve = 1;
+}
+
+// ── Mesh / Beacon ───────────────────────────────────────────────────────────
+
+message BeaconMessage {
+  uint32 version = 1;
+  string device_id = 2;
+  string name = 3;
+  uint32 port = 4;
+  string fingerprint = 5;
+  string os = 6;
+  string role = 7;
+  bool mesh = 8;
+  uint32 beacon_interval_ms = 9;
+  int32 rssi = 10;
+  bytes payload = 11;
+}
+
+message ProbeMessage {
+  uint32 version = 1;
+  string device_id = 2;
+}
+
+message InviteMessage {
+  uint32 version = 1;
+  string device_id = 2;
+  string name = 3;
+  string os = 4;
+  uint32 port = 5;
+  string fingerprint = 6;
+}
+
+message MeshRosterMessage {
+  repeated string peers = 1;
+  repeated RosterMember members = 2;
+  uint64 revision = 3;
+}
+
+message MeshRefusedMessage {
+  string reason = 1;
+}
+
+// ── Tether (iPhone Continuity) ──────────────────────────────────────────────
+
+message TetherBtNotification {
+  string app_name = 1;
+  string title = 2;
+  string body = 3;
+  uint64 timestamp = 4;
+  uint32 uid = 5;
+  string category = 6;
+  string thread_id = 7;
+}
+
+message TetherBtNotificationRemoved {
+  uint32 uid = 1;
+}
+
+message TetherBtStatusMessage {
+  bool connected = 1;
+  string adapter = 2;
+  string device = 3;
+  bool enabled = 4;
+}
+
+message TetherBtListDevicesMessage {
+  repeated string devices = 1;
+}
+
+message TetherBtConnectionMessage {
+  string status = 1;
+}
+
+message TetherClipboardGetMessage {}
+message TetherClipboardSetMessage {
+  string content = 1;
+  string kind = 2;
+}
+
+message TetherClipboardUpdatedMessage {
+  string kind = 1;
+}
+
+message TetherClipboardContentMessage {
+  string content = 1;
+  string kind = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 parts = 5;
+}
+
+message TetherSendMessage {
+  string thread = 1;
+  string body = 2;
+}
+
+message TetherThreadsMessage {
+  repeated TetherThread items = 1;
+}
+
+message TetherThread {
+  string id = 1;
+  repeated string addresses = 2;
+  string name = 3;
+  string snippet = 4;
+  uint64 at = 5;
+  uint32 unread = 6;
+  bool out = 7;
+}
+
+message TetherLoadThreadMessage {
+  string thread = 1;
+  uint32 limit = 2;
+  repeated TetherSms items = 3;
+  bool more = 4;
+}
+
+message TetherSms {
+  string id = 1;
+  string body = 2;
+  uint64 at = 3;
+  bool out = 4;
+  string from = 5;
+  string status = 6;
+  repeated string parts = 7;
+}
+
+message TetherMarkReadMessage {
+  string thread = 1;
+  bool read = 2;
+}
+
+message TetherSendResultMessage {
+  bool success = 1;
+  string error_detail = 2;
+}
+
+message TetherListNotificationsMessage {
+  repeated TetherBtNotification items = 1;
+}
+
+message TetherListMessagesMessage {
+  repeated TetherSms items = 1;
+}
+
+message TetherContactsMessage {
+  string query = 1;
+  uint32 limit = 2;
+  repeated ContactItem items = 3;
+}
+
+message TetherContactsSortMessage {
+  bool by_last_name = 1;
+}
+
+message TetherCallDialMessage {
+  string number = 1;
+}
+
+message TetherCallActionMessage {
+  string action = 1;
+  bool on = 2;
+}
+
+message TetherCallTonesMessage {
+  string tones = 1;
+}
+
+message TetherCallHistoryMessage {
+  repeated CallLogItem items = 1;
+}
+
+message TetherCallHoldMessage {
+  bool on = 1;
+}
+
+message TetherCallMuteMessage {
+  bool on = 1;
+}
+
+message TetherPairPendingMessage {
+  string device_name = 1;
+}
+
+message TetherPairAcceptedMessage {
+  string device_name = 1;
+}
+
+message TetherOtpAvailableMessage {
+  string otp = 1;
+  string source = 2;
+}
+
+message TetherFileStartedMessage {
+  string filename = 1;
+  uint64 size = 2;
+  string transfer_id = 3;
+}
+
+message TetherFileChunkAckMessage {
+  string transfer_id = 1;
+  uint32 chunk_index = 2;
+  uint64 offset = 3;
+}
+
+message TetherFileCompletedMessage {
+  string transfer_id = 1;
+  bool ok = 2;
+  string error_detail = 3;
+}
+
+message TetherFileErrorMessage {
+  string transfer_id = 1;
+  string error_detail = 2;
+}
+
+message TetherAirpodsModeMessage {
+  string mode = 1;
+}
+
+message TetherAirpodsPauseMessage {
+  bool enabled = 1;
+}
+
+message TetherAirpodsConnectMessage {}
+
+message TetherOpenUrlMessage {
+  string url = 1;
+}
+
+message TetherSendOtpMessage {
+  string code = 1;
+  string source = 2;
+}
+
+message TetherRequestOtpMessage {}
+
+message TetherConsumeOtpMessage {
+  string otp = 1;
+}
+
+// ── Discovery Result ────────────────────────────────────────────────────────
+
+message DiscoveryResultMessage {
+  repeated BeaconMessage devices = 1;
+}
+
+// ── Mesh Metadata ───────────────────────────────────────────────────────────
+
+message MeshBeaconMetadata {
+  string device_id = 1;
+  string name = 2;
+  string os = 3;
+  string role = 4;
+  uint32 port = 5;
+  uint32 beacon_interval_ms = 6;
+  int32 rssi = 7;
+  bool mesh_capable = 8;
+  bool fx_capable = 9;
+  uint64 last_seen_ms = 10;
+}
+
+// ── gRPC Envelope & PacketType ──────────────────────────────────────────────
+// BS-26 Phase 1: typed transport envelope replacing the legacy flat WireMessage.type string.
+
+enum PacketType {
+  PKT_UNSPECIFIED = 0;
+  PKT_K_MM = 1;
+  PKT_K_MD = 2;
+  PKT_K_MU = 3;
+  PKT_K_WH = 4;
+  PKT_K_KD = 5;
+  PKT_K_KU = 6;
+  PKT_K_KVK = 7;
+  PKT_GESTURE = 8;
+  PKT_KVM_CAPS = 9;
+  PKT_KVM_LOCK = 10;
+  PKT_KVM_TAKE = 11;
+  PKT_KVM_NEXT = 12;
+  PKT_KVM_HOME = 13;
+  PKT_KVM_RELEASE = 14;
+  PKT_KVM_ACCEPT = 15;
+  PKT_KVM_REFUSE = 16;
+  PKT_KVM_LAYOUT = 17;
+  PKT_HELLO = 18;
+  PKT_WELCOME = 19;
+  PKT_PAIR_START = 20;
+  PKT_PAIR_NONCE = 21;
+  PKT_PAIR_REVEAL = 22;
+  PKT_PAIR_CONFIRM = 23;
+  PKT_PAIR_OK = 24;
+  PKT_PAIR_CANCEL = 25;
+  PKT_PING = 26;
+  PKT_PONG = 27;
+  PKT_BYE = 28;
+  PKT_CLIP = 29;
+  PKT_CLIPBOARD_GET = 30;
+  PKT_CLIPBOARD_SET = 31;
+  PKT_SCREEN_STATE = 32;
+  PKT_SCREEN_CTL = 33;
+  PKT_AUDIO = 34;
+  PKT_FILES_BATCH = 35;
+  PKT_FILES_CHUNK = 36;
+  PKT_FILES_DONE = 37;
+  PKT_FILE_OFFER = 38;
+  PKT_FILE_ACCEPT = 39;
+  PKT_FILE_REFUSE = 40;
+  PKT_FILE_END = 41;
+  PKT_FILE_CANCEL = 42;
+  PKT_FILE_PULL = 43;
+  PKT_NOTIF_POLICY = 44;
+  PKT_NOTIF_ACTION = 45;
+  PKT_CHAT = 46;
+  PKT_MESH_ROSTER = 47;
+  PKT_MESH_HELLO = 48;
+  PKT_TERMINAL = 49;
+  PKT_APPS_WANT = 50;
+  PKT_APPS_LIST = 51;
+  PKT_APPS_LAUNCH = 52;
+  PKT_SHARED_FOLDER = 53;
+  PKT_REZUME = 54;
+  PKT_ERROR = 55;
+  PKT_OK = 56;
+}
+
+message Envelope {
+  PacketType type = 1;
+  uint32 version = 2;
+  string id = 3;
+  string target = 4;
+  bytes payload = 5;
+}
+
+// Compact KVM input — the hot path. Oneof keeps each event under 8 bytes on the wire.
+message KvmInput {
+  oneof event {
+    MouseMove mm = 1;
+    MouseButton md = 2;
+    MouseButton mu = 3;
+    Wheel wh = 4;
+    KeyDown kd = 5;
+    KeyUp ku = 6;
+    KeyVk kvk = 7;
+    Gesture gesture = 8;
+  }
+}
+message MouseMove { double dx = 1; double dy = 2; }
+message MouseButton { int32 button = 1; }
+message Wheel { double delta = 1; }
+message KeyDown { uint32 vk = 1; uint32 mods = 2; }
+message KeyUp { uint32 vk = 1; uint32 mods = 2; }
+message KeyVk { uint32 vk = 1; string ch = 2; string im = 3; uint32 mods = 4; }
+message Gesture { string direction = 1; }
+
+message Hello {
+  uint32 version = 1;
+  string session_key = 2;
+  bool resume = 3;
+  bool fx = 4;
+  bool fx_plain = 5;
+  string auth_token = 6;
+}
+message Welcome {
+  uint32 version = 1;
+  string session_key = 2;
+  bool resumed = 3;
+}
+message Bye {}
+message Ping { uint64 nonce = 1; }
+message Pong { uint64 nonce = 1; }
+
+message PairStart { string code = 1; }
+message PairNonce { string nonce_hex = 1; }
+message PairReveal { string nonce_hex = 1; string commit_hex = 2; string fingerprint = 3; string name = 4; string os = 5; }
+message PairConfirm { bool accept = 1; }
+message PairOk { string token = 1; string mac_id = 2; string mac_name = 3; string os = 4; }
+message PairCancel { string reason = 1; }
+
+message KvmTake { bool mouse = 1; bool keyboard = 2; string via = 3; double edge_at = 4; }
+message KvmAccept {}
+message KvmRefuse { string why = 1; }
+message KvmRelease {}
+message KvmHome {}
+message KvmNext { string route = 1; string to = 2; double offset = 3; }
+message KvmLock { bool on = 1; }
+message KvmLayout { string side = 1; double along = 2; double screen_w = 3; double screen_h = 4; }
+
+message ClipSet { string text = 1; uint64 timestamp = 2; string origin = 3; string kind = 4; }
+message ClipboardGet {}
+message ClipboardSet { string content = 1; string kind = 2; }
+
+message ScreenState { bool on = 1; string mode = 2; bool remote = 3; }
+message ScreenCtl { bool share = 1; string mode = 2; bool close = 3; }
+
+message AudioFrame { bytes data = 1; uint64 pts = 2; string codec = 3; }
+
+message FilesBatch { string batch_id = 1; repeated FileItem batch_files = 2; uint64 total_bytes = 3; repeated string file_names = 4; string target = 5; repeated string direct_links = 6; }
+message FilesChunk { string batch_id = 1; string file_id = 2; uint64 offset = 3; uint64 length = 4; bytes data = 5; string sha256_chunk = 6; string target = 7; repeated string direct_links = 8; }
+message FilesDone { string batch_id = 1; string file_id = 2; string sha256_total = 3; string target = 4; repeated string direct_links = 5; string path = 6; string error_detail = 7; }
+message FileOffer { string id = 1; string name = 2; uint64 size = 3; string drop = 4; string batch = 5; string rel_path = 6; uint32 index = 7; uint32 count = 8; uint64 bytes_transferred = 9; bool cont = 10; }
+message FileAccept { string id = 1; }
+message FileRefuse { string id = 1; string why = 2; }
+message FileEnd { string id = 1; string sha256 = 2; }
+message FileCancel { string batch_id = 1; bool pause = 2; }
+message FilePull { string id = 1; bool failed = 2; }
+message FilesAck { string batch_id = 1; string file_id = 2; uint64 offset = 3; }
+
+message NotifPolicy { bool accept = 1; }
+message NotifAction { string id = 1; string text = 2; }
+
+message MeshRoster { repeated string peers = 1; repeated RosterMember members = 2; }
+message MeshHello { string token = 1; }
+
+message TerminalRequest { uint32 vk = 1; bool down = 2; bool extended = 3; }
+
+message AppsWant {}
+message AppsList { bool apps = 1; }
+message AppsLaunch { string name = 1; string id = 2; }
+
+message SharedFolder { bool on = 1; uint32 port = 2; string secret = 3; string name = 4; }
+
+message RezumeAction { bool on = 1; }
+message ErrorMsg { string code = 1; string message = 2; }
+message OkMsg { bool ok = 1; }
+message MeshStamps { repeated string peers = 1; }
+
+// ── Typed payload oneof ──────────────────────────────────────────────────────
+// Every Envelope carries exactly one of these. The `extra` map holds unknown fields.
+
+message PacketPayload {
+  oneof body {
+    Hello hello = 1;
+    Welcome welcome = 2;
+    KvmInput kvm_input = 3;
+    PairStart pair_start = 4;
+    PairNonce pair_nonce = 5;
+    PairReveal pair_reveal = 6;
+    PairConfirm pair_confirm = 7;
+    PairOk pair_ok = 8;
+    PairCancel pair_cancel = 9;
+    KvmTake kvm_take = 10;
+    KvmAccept kvm_accept = 11;
+    KvmRefuse kvm_refuse = 12;
+    KvmRelease kvm_release = 13;
+    KvmHome kvm_home = 14;
+    KvmNext kvm_next = 15;
+    KvmLock kvm_lock = 16;
+    KvmLayout kvm_layout = 17;
+    ClipSet clip_set = 18;
+    ClipboardGet clipboard_get = 19;
+    ClipboardSet clipboard_set = 20;
+    ScreenState screen_state = 21;
+    ScreenCtl screen_ctl = 22;
+    AudioFrame audio_frame = 23;
+    FilesBatch files_batch = 24;
+    FilesChunk files_chunk = 25;
+    FilesDone files_done = 26;
+    FileOffer file_offer = 27;
+    FileAccept file_accept = 28;
+    FileRefuse file_refuse = 29;
+    FileEnd file_end = 30;
+    FileCancel file_cancel = 31;
+    FilePull file_pull = 32;
+    NotifPolicy notif_policy = 33;
+    NotifAction notif_action = 34;
+    ChatMessage chat_message = 35;
+    MeshRoster mesh_roster = 36;
+    MeshHello mesh_hello = 37;
+    TerminalRequest terminal_request = 38;
+    AppsWant apps_want = 39;
+    AppsList apps_list = 40;
+    AppsLaunch apps_launch = 41;
+    SharedFolder shared_folder = 42;
+    RezumeAction rezume_action = 43;
+    ErrorMsg error_msg = 44;
+    OkMsg ok_msg = 45;
+    MeshStamps mesh_stamps = 46;
+    Bye bye = 47;
+    Ping ping = 48;
+    Pong pong = 49;
+    FilesAck files_ack = 50;
+  }
+}
+
+message FileChunk {
+  string batch_id = 1;
+  string file_id = 2;
+  uint64 offset = 3;
+  uint32 seq = 4;
+  bytes data = 5;
+  bytes sha256 = 6;
+  bool last = 7;
+}
+message FileAck {
+  string batch_id = 1;
+  string file_id = 2;
+  uint64 offset = 3;
+  bool accepted = 4;
+}
+message ScreenFrame {
+  bytes data = 1;
+  uint64 pts = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  string codec = 5;
+}
+message StreamAck {
+  uint64 pts = 1;
+  bool accepted = 2;
+}
+message AudioChunk {
+  bytes data = 1;
+  uint64 pts = 2;
+  uint32 rate = 3;
+  uint32 channels = 4;
+}
+message AudioAck {
+  uint64 pts = 1;
+  bool accepted = 2;
+}
+
+// ── gRPC Services ────────────────────────────────────────────────────────────
+
+service GlideDeskControl {
+  // Bidirectional streaming replaces the WebSocket control channel.
+  rpc Session(stream Envelope) returns (stream Envelope);
+}
+
+service FileTransfer {
+  // Bidi-stream for large files — avoids the 4 MiB unary message limit.
+  rpc Transfer(stream FileChunk) returns (stream FileAck);
+}
+
+service ScreenStream {
+  rpc Stream(stream ScreenFrame) returns (stream StreamAck);
+}
+
+service AudioStream {
+  rpc Stream(stream AudioChunk) returns (stream AudioAck);
+}

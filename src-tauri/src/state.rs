@@ -288,6 +288,10 @@ pub struct NetState {
     pub hotspot_saved: bool,
     #[serde(default)]
     pub location: bool,
+    #[serde(rename = "grpcPreferred", default = "default_true")]
+    pub grpc_preferred: bool,
+    #[serde(rename = "grpcOnly", default)]
+    pub grpc_only: bool,
 }
 
 /// Whether `GLIDEDESK_ALLOW_PLAINTEXT=1` turns the unencrypted transport on.
@@ -329,6 +333,8 @@ impl Default for NetState {
             hotspot_ssid: String::new(),
             hotspot_saved: false,
             location: false,
+            grpc_preferred: true,
+            grpc_only: false,
         }
     }
 }
@@ -2230,14 +2236,16 @@ impl AppState {
     }
 
     pub fn snapshot(&self) -> FullState {
-        let mut snap = self.inner.read().clone();
+        // Clone everything while the locks are held, then drop the guards before any blocking I/O
+        // or derived computation — the IPC thread is the same thread that runs the webview event loop,
+        // so holding a read guard across a blocking call (e.g. local_ip_addresses → UDP bind or
+        // ipconfig getifaddr) would deadlock and freeze the entire window.
+        let (mut snap, phone_transfers) = {
+            let inner = self.inner.read().clone();
+            let transfers = self.phone_transfers.read().clone();
+            (inner, transfers)
+        };
         snap.addresses = local_ip_addresses();
-        // The hub pages talk to the phone *app* over the session, so a phone on the desk is a
-        // connected phone — that is also what `UI.isPhone` uses to show the pages in the first
-        // place (`ui-kit.js`). Deriving these from `phone.connected` alone (the ADB/scrcpy mirror)
-        // made the two disagree: with the phone's session up and listed in the sidebar, Phone
-        // Files said "Connect your phone to use Files: click it at the top of the sidebar" and the
-        // pointer had nowhere to go, because clicking the phone does not start a mirror (`T086`).
         let phone_peer = snap
             .clients
             .iter()
@@ -2247,21 +2255,10 @@ impl AppState {
             .map(|p| p.name.clone())
             .or_else(|| snap.phone.connected.as_ref().map(|p| p.name.clone()))
             .unwrap_or_default();
-        // `stream.state` answers exactly one question — is this computer watching the other
-        // one's screen — and `watching` is the fact that decides it. Four separate writers used
-        // to keep a second copy, and one of them wrote "active", a value no page understood.
         snap.stream.state = if snap.stream.watching { "on" } else { "off" }.to_string();
-        // Cursor sharing over Bluetooth: `kvm.ble` is the person's setting and the transport is
-        // the session's, so "paused" is the pair of them — off over Bluetooth, back on over Wi-Fi
-        // — rather than a flag of its own. Five gates read it and nothing ever wrote it, which is
-        // why it is derived here. (Every session this build makes is TCP on 47800, so it reads
-        // false today; the rule is the ported one, so a BLE link would start working.)
         snap.kvm_state.paused = !snap.kvm.ble && snap.net.transport == "ble";
         snap.kvm_state.portals = build_portals_view(&snap);
-        // The phone's transfers are the same three rows, when the phone is the newest thing
-        // happening (`../specs/003-mount-without-adb/plan.md` § state.rs). The pipelines own the
-        // numbers; this only puts them where both Files pages already look.
-        snap.files = present_phone_files(snap.files, &self.phone_transfers.read());
+        snap.files = present_phone_files(snap.files, &phone_transfers);
         snap
     }
 

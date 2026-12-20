@@ -8,6 +8,7 @@ edition = "2021"
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
+tonic-build = { version = "0.12", features = ["prost"] }
 
 [dependencies]
 tauri = { version = "2.0", features = ["tray-icon"] }
@@ -37,6 +38,11 @@ socket2 = { version = "0.5", features = ["all"] }
 tauri-plugin-notification = "2"
 plist = "1"
 tauri-plugin-dialog = "2"
+tonic = { version = "0.12", features = ["tls", "transport"] }
+prost = "0.13"
+prost-types = "0.13"
+bytes = "1"
+tokio-stream = "0.1"
 # xcap v0.1.1 has compatibility issues with modern rustc; using scrap or image capture natively
 
 

@@ -107,6 +107,12 @@ impl LocalTlsIdentity {
             .with_single_cert(cert_chain, key)
             .map_err(|e| format!("Failed to build TLS ServerConfig: {}", e))
     }
+
+    pub fn server_config_h2(&self) -> Result<ServerConfig, String> {
+        let mut cfg = self.server_config()?;
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(cfg)
+    }
 }
 
 #[derive(Debug, Clone)]
