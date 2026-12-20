@@ -251,6 +251,9 @@ mod linux_capture {
 }
 
 pub fn capture_display() -> Result<(u32, u32, Vec<u8>), String> {
+    if !crate::console_lock::capture_allowed() {
+        return Err("Screen capture is not allowed while the console is locked".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         macos_capture::capture_primary_display()

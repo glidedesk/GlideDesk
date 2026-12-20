@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s *)",
+      "Bash(railway logs *)",
+      "Bash(cargo check *)",
+      "Bash(adb -s *)",
+      "Bash(ssh -p *)",
+      "Bash(chrome-use --cdp *)",
+      "Bash(curl -sL *)",
+      "Bash(railway status *)",
+      "Bash(chrome-use --browser *)",
+      "mcp__plugin_context-mode_context-mode__ctx_search",
+      "mcp__plugin_context-mode_context-mode__ctx_index",
+      "mcp__rust-anything__analyze",
+      "mcp__rust-anything__map",
+      "mcp__rust-anything__obligations_check"
+    ]
+  }
+}

@@ -89,6 +89,56 @@ const UI = {
     };
   },
 
+  // Sub-tabs inside a page: `items` = [{ id, title, cards, toggle?: { get, set, disabled? } }].
+  // Returns a DOM element with `.update(state)` attached.
+  tabbed(id, items = []) {
+    const wrap = UI.el('div', { class: 'tabbed', attrs: { 'data-tabbed': id } });
+    const bar = UI.el('div', { class: 'seg', attrs: { role: 'tablist' } });
+    const head = UI.el('div', { class: 'row', styles: { marginBottom: '12px' } }, [bar]);
+    const toggleControls = UI.el('div', { class: 'controls' });
+    head.append(toggleControls);
+    wrap.append(head);
+
+    let activeId = items[0] ? items[0].id : '';
+    const entries = items.map((item) => {
+      const btn = UI.el('button', {
+        text: item.title,
+        attrs: { type: 'button', role: 'tab', 'aria-selected': String(item.id === activeId) },
+      });
+      const pane = UI.el('div', { class: 'tabbed-pane' }, item.cards || []);
+      const sw = item.toggle ? UI.switch((v) => item.toggle.set(v), { label: item.title }) : null;
+      btn.onclick = () => {
+        activeId = item.id;
+        syncActive();
+      };
+      bar.append(btn);
+      wrap.append(pane);
+      return { item, btn, pane, sw };
+    });
+
+    function syncActive() {
+      for (const e of entries) {
+        const on = e.item.id === activeId;
+        e.btn.classList.toggle('on', on);
+        e.btn.setAttribute('aria-selected', String(on));
+        e.pane.hidden = !on;
+      }
+      const cur = entries.find((e) => e.item.id === activeId);
+      toggleControls.replaceChildren(...(cur && cur.sw ? [cur.sw.el] : []));
+    }
+    syncActive();
+
+    wrap.update = (s) => {
+      for (const e of entries) {
+        if (e.sw && e.item.toggle) {
+          e.sw.set(!!e.item.toggle.get(s));
+          if (e.item.toggle.disabled) e.sw.disable(!!e.item.toggle.disabled(s));
+        }
+      }
+    };
+    return wrap;
+  },
+
   select(options, onChange) {
     const el = UI.el('select');
     let key = '';

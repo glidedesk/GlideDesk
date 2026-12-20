@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GlideDesk iPhone Integration — Architecture</title>
+<style>
+  :root {
+    --bg: #1a1a2e;
+    --surface: #16213e;
+    --card: #0f3460;
+    --accent: #5ac8fa;
+    --accent2: #ff6b6b;
+    --accent3: #ffd93d;
+    --accent4: #6bcb77;
+    --text: #e0e0e0;
+    --text2: #a0a0a0;
+    --border: #2a2a4a;
+    --iphone: #b8d4e3;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Mono', monospace;
+    font-size: 13px;
+    padding: 20px;
+    min-height: 100vh;
+  }
+  h1 {
+    font-size: 18px;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+  .subtitle { color: var(--text2); margin-bottom: 20px; font-size: 12px; }
+
+  .diagram {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 1200px;
+  }
+
+  .layer {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    position: relative;
+  }
+  .layer-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: var(--accent);
+    margin-bottom: 12px;
+    font-weight: 600;
+  }
+
+  /* Layer 1: iPhone */
+  .iphone-features {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .feat {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .feat .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  /* Layer 2: Daemon */
+  .daemon-box {
+    text-align: center;
+    padding: 16px;
+  }
+  .daemon-name {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--accent3);
+  }
+  .daemon-sub {
+    font-size: 11px;
+    color: var(--text2);
+    margin-top: 4px;
+  }
+  .daemon-details {
+    display: flex;
+    justify-content: center;
+    gap: 20px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+  }
+  .daemon-detail {
+    font-size: 11px;
+    color: var(--text2);
+  }
+  .daemon-detail strong {
+    color: var(--text);
+  }
+
+  /* Layer 3: Rust Backend */
+  .rust-flow {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .rust-block {
+    flex: 1;
+    min-width: 200px;
+    background: var(--card);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .rust-block h3 {
+    font-size: 12px;
+    color: var(--accent4);
+    margin-bottom: 8px;
+  }
+  .cmd-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .cmd {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    color: var(--text2);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .cmd:hover {
+    border-color: var(--accent4);
+    color: var(--accent4);
+  }
+  .cmd.cmd-send { border-left: 2px solid var(--accent4); }
+  .cmd.cmd-event { border-left: 2px solid var(--accent3); }
+
+  .arrow-down {
+    text-align: center;
+    color: var(--text2);
+    font-size: 20px;
+    padding: 4px 0;
+  }
+
+  /* Layer 4: Bridge */
+  .bridge-flow {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .bridge-col {
+    flex: 1;
+    min-width: 180px;
+  }
+  .bridge-col h3 {
+    font-size: 12px;
+    margin-bottom: 8px;
+  }
+  .bridge-col .cmd {
+    display: inline-block;
+    margin: 2px;
+  }
+
+  /* Layer 5: UI */
+  .ui-layout {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .ui-component {
+    background: var(--card);
+    border-radius: 8px;
+    padding: 12px;
+    min-width: 160px;
+    flex: 1;
+  }
+  .ui-component h3 {
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+  .ui-component ul {
+    list-style: none;
+    font-size: 11px;
+    color: var(--text2);
+  }
+  .ui-component li::before {
+    content: "→ ";
+    color: var(--accent);
+  }
+
+  /* Connection lines */
+  .connector {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 0;
+    color: var(--text2);
+    font-size: 11px;
+    gap: 8px;
+  }
+  .connector .line {
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+    max-width: 300px;
+  }
+  .connector .arrow { color: var(--accent); }
+
+  /* Legend */
+  .legend {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+    padding: 12px;
+    background: var(--surface);
+    border-radius: 8px;
+  }
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text2);
+  }
+  .legend-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+  }
+
+  /* Stats */
+  .stats {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 16px;
+    text-align: center;
+  }
+  .stat-value {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .stat-label {
+    font-size: 10px;
+    color: var(--text2);
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+
+  .highlight {
+    color: var(--accent4);
+  }
+  .warn { color: var(--accent3); }
+  .error { color: var(--accent2); }
+
+  .section-toggle {
+    cursor: pointer;
+    user-select: none;
+  }
+  .section-toggle::after {
+    content: " ▼";
+    font-size: 9px;
+  }
+  .section-toggle.collapsed::after {
+    content: " ▶";
+  }
+  .collapsible {
+    overflow: hidden;
+    transition: max-height 0.3s;
+  }
+</style>
+</head>
+<body>
+
+<h1>GlideDesk — iPhone Continuity Integration</h1>
+<p class="subtitle">Complete data flow: iPhone → tetherd → Rust backend → JS bridge → UI</p>
+
+<div class="stats">
+  <div class="stat"><div class="stat-value">7</div><div class="stat-label">Files changed</div></div>
+  <div class="stat"><div class="stat-value">29</div><div class="stat-label">Tauri commands</div></div>
+  <div class="stat"><div class="stat-value">19</div><div class="stat-label">Event channels</div></div>
+  <div class="stat"><div class="stat-value">0</div><div class="stat-label">Compile errors</div></div>
+</div>
+
+<div class="diagram">
+
+  <!-- Layer 1: iPhone -->
+  <div class="layer">
+    <div class="layer-title">📱 Layer 1 — iPhone + iOS App</div>
+    <div class="iphone-features">
+      <div class="feat"><span class="dot" style="background:#5ac8fa"></span>Notifications</div>
+      <div class="feat"><span class="dot" style="background:#34d399"></span>iMessage / SMS</div>
+      <div class="feat"><span class="dot" style="background:#b8d4e3"></span>Clipboard Sync</div>
+      <div class="feat"><span class="dot" style="background:#ffd93d"></span>Contacts</div>
+      <div class="feat"><span class="dot" style="background:#ff6b6b"></span>Phone Calls</div>
+      <div class="feat"><span class="dot" style="background:#a78bfa"></span>AirPods</div>
+      <div class="feat"><span class="dot" style="background:#6bcb77"></span>File Transfer</div>
+      <div class="feat"><span class="dot" style="background:#f97316"></span>OTP</div>
+    </div>
+  </div>
+
+  <div class="connector"><div class="line"></div><span class="arrow">⟶ Bluetooth LE + mTLS/TCP</span><div class="line"></div></div>
+
+  <!-- Layer 2: tetherd -->
+  <div class="layer">
+    <div class="layer-title">🔧 Layer 2 — tetherd Daemon (C++)</div>
+    <div class="daemon-box">
+      <div class="daemon-name">tetherd</div>
+      <div class="daemon-sub">zackb/tether — Unix socket at $XDG_RUNTIME_DIR/tetherd.sock</div>
+      <div class="daemon-details">
+        <div class="daemon-detail"><strong>Protocol:</strong> newline-delimited JSON</div>
+        <div class="daemon-detail"><strong>Transport:</strong> Unix domain socket</div>
+        <div class="daemon-detail"><strong>Version:</strong> 0.3.9</div>
+        <div class="daemon-detail"><strong>Depends:</strong> BlueZ, OpenSSL, GLib, Avahi</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="connector"><div class="line"></div><span class="arrow">⟶ JSON over Unix socket</span><div class="line"></div></div>
+
+  <!-- Layer 3: Rust Backend -->
+  <div class="layer">
+    <div class="layer-title section-toggle" onclick="this.classList.toggle('collapsed');this.nextElementSibling.style.display=this.classList.contains('collapsed')?'none':'block'">🦀 Layer 3 — Rust Backend (Tauri)</div>
+    <div class="rust-flow">
+      <div class="rust-block">
+        <h3>📦 Module: tether.rs</h3>
+        <div style="font-size:11px;color:var(--text2);margin-bottom:8px;">TetherClient + TetherState + TetherMessage</div>
+        <div class="cmd-list">
+          <span class="cmd cmd-send">start()</span>
+          <span class="cmd cmd-send">stop()</span>
+          <span class="cmd cmd-send">send()</span>
+        </div>
+      </div>
+      <div class="rust-block">
+        <h3>📤 Commands → daemon (29)</h3>
+        <div class="cmd-list">
+          <span class="cmd cmd-send" title="clipboard_get/set">clipboard_×2</span>
+          <span class="cmd cmd-send" title="bt_call_dial/action/tones/hold/mute">call_×5</span>
+          <span class="cmd cmd-send" title="bt_list_contacts">contacts_×2</span>
+          <span class="cmd cmd-send" title="bt_send_message/threads/load/mark_read">msg_×4</span>
+          <span class="cmd cmd-send" title="bt_list_notifications">notif_×2</span>
+          <span class="cmd cmd-send" title="pair_request/accepted">pair_×2</span>
+          <span class="cmd cmd-send" title="bt_status/list_devices/connection">bt_×6</span>
+          <span class="cmd cmd-send" title="file_start/chunk/end">file_×3</span>
+          <span class="cmd cmd-send" title="new_otp/request_otp/consume_otp">otp_×3</span>
+          <span class="cmd cmd-send" title="open_url">misc_×2</span>
+        </div>
+      </div>
+      <div class="rust-block">
+        <h3>📥 Events ← daemon (19)</h3>
+        <div class="cmd-list">
+          <span class="cmd cmd-event" title="bt_notification + removed">notif_×2</span>
+          <span class="cmd cmd-event" title="bt_message + threads + send_result">msg_×3</span>
+          <span class="cmd cmd-event" title="bt_calls + call_history + result">call_×3</span>
+          <span class="cmd cmd-event" title="bt_contacts">contacts</span>
+          <span class="cmd cmd-event" title="clipboard_updated + content">clipboard_×2</span>
+          <span class="cmd cmd-event" title="pair_pending + accepted">pair_×2</span>
+          <span class="cmd cmd-event" title="bt_status">bt_status</span>
+          <span class="cmd cmd-event" title="file_started + completed">file_×2</span>
+          <span class="cmd cmd-event" title="otp_available">otp</span>
+          <span class="cmd cmd-event" title="hello + discovery + error">sys_×3</span>
+        </div>
+      </div>
+      <div class="rust-block">
+        <h3>🔌 commands.rs (29 wrappers)</h3>
+        <div style="font-size:11px;color:var(--text2);">Each #[tauri::command] bridges JS → TetherClient method via tokio::async_runtime::handle()</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="connector"><div class="line"></div><span class="arrow">⟶ Tauri IPC (invoke + emit)</span><div class="line"></div></div>
+
+  <!-- Layer 4: Bridge -->
+  <div class="layer">
+    <div class="layer-title section-toggle" onclick="this.classList.toggle('collapsed');this.nextElementSibling.style.display=this.classList.contains('collapsed')?'none':'block'">🌉 Layer 4 — JS Bridge</div>
+    <div class="bridge-flow">
+      <div class="bridge-col">
+        <h3 style="color:var(--accent4)">Commands (29)</h3>
+        <div class="cmd-list">
+          <span class="cmd cmd-send">tetherClipboardGet</span>
+          <span class="cmd cmd-send">tetherClipboardSet</span>
+          <span class="cmd cmd-send">tetherBtStatus</span>
+          <span class="cmd cmd-send">tetherBtListDevices</span>
+          <span class="cmd cmd-send">tetherBtConnection</span>
+          <span class="cmd cmd-send">tetherCallDial</span>
+          <span class="cmd cmd-send">tetherCallAction</span>
+          <span class="cmd cmd-send">tetherCallTones</span>
+          <span class="cmd cmd-send">tetherCallHistory</span>
+          <span class="cmd cmd-send">tetherCallHold</span>
+          <span class="cmd cmd-send">tetherCallMute</span>
+          <span class="cmd cmd-send">tetherSendMessage</span>
+          <span class="cmd cmd-send">tetherListThreads</span>
+          <span class="cmd cmd-send">tetherLoadThread</span>
+          <span class="cmd cmd-send">tetherMarkRead</span>
+          <span class="cmd cmd-send">tetherListContacts</span>
+          <span class="cmd cmd-send">tetherContactsSort</span>
+          <span class="cmd cmd-send">tetherNotifAction</span>
+          <span class="cmd cmd-send">tetherAcceptPair</span>
+          <span class="cmd cmd-send">tetherRequestPair</span>
+          <span class="cmd cmd-send">tetherOpenUrl</span>
+          <span class="cmd cmd-send">tetherSendOtp</span>
+          <span class="cmd cmd-send">tetherRequestOtp</span>
+          <span class="cmd cmd-send">tetherConsumeOtp</span>
+          <span class="cmd cmd-send">tetherUnpair</span>
+          <span class="cmd cmd-send">tetherForgetDevice</span>
+          <span class="cmd cmd-send">tetherRemoveThread</span>
+          <span class="cmd cmd-send">tetherListNotifications</span>
+          <span class="cmd cmd-send">tetherListMessages</span>
+        </div>
+      </div>
+      <div class="bridge-col">
+        <h3 style="color:var(--accent3)">Events (19)</h3>
+        <div class="cmd-list">
+          <span class="cmd cmd-event">onTetherEvent</span>
+          <span class="cmd cmd-event">onTetherNotification</span>
+          <span class="cmd cmd-event">onTetherNotifRemoved</span>
+          <span class="cmd cmd-event">onTetherMessage</span>
+          <span class="cmd cmd-event">onTetherThreads</span>
+          <span class="cmd cmd-event">onTetherSendResult</span>
+          <span class="cmd cmd-event">onTetherCalls</span>
+          <span class="cmd cmd-event">onTetherCallHistory</span>
+          <span class="cmd cmd-event">onTetherCallResult</span>
+          <span class="cmd cmd-event">onTetherContacts</span>
+          <span class="cmd cmd-event">onTetherClipboard</span>
+          <span class="cmd cmd-event">onTetherClipboardChanged</span>
+          <span class="cmd cmd-event">onTetherBtStatus</span>
+          <span class="cmd cmd-event">onTetherOtp</span>
+          <span class="cmd cmd-event">onTetherPairPending</span>
+          <span class="cmd cmd-event">onTetherPairAccepted</span>
+          <span class="cmd cmd-event">onTetherFileStarted</span>
+          <span class="cmd cmd-event">onTetherFileCompleted</span>
+          <span class="cmd cmd-event">onTetherError</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="connector"><div class="line"></div><span class="arrow">⟶ window.glidedesk API</span><div class="line"></div></div>
+
+  <!-- Layer 5: UI -->
+  <div class="layer">
+    <div class="layer-title section-toggle" onclick="this.classList.toggle('collapsed');this.nextElementSibling.style.display=this.classList.contains('collapsed')?'none':'block'">🖥️ Layer 5 — UI (ui-tether.js)</div>
+    <div class="ui-layout">
+      <div class="ui-component">
+        <h3 style="color:var(--accent)">📱 iPhone Tab</h3>
+        <ul>
+          <li>Connection status</li>
+          <li>Paired devices list</li>
+          <li>Clipboard sync (get + auto-pull)</li>
+          <li>Notifications feed (live)</li>
+        </ul>
+      </div>
+      <div class="ui-component">
+        <h3 style="color:var(--accent4)">💬 Messages</h3>
+        <ul>
+          <li>Thread list (sidebar)</li>
+          <li>Conversation view</li>
+          <li>Compose + send</li>
+          <li>Load history</li>
+          <li>Mark as read</li>
+        </ul>
+      </div>
+      <div class="ui-component">
+        <h3 style="color:var(--accent3)">👤 Contacts</h3>
+        <ul>
+          <li>Search input</li>
+          <li>Contact list with photos</li>
+          <li>Phone numbers</li>
+        </ul>
+      </div>
+      <div class="ui-component">
+        <h3 style="color:var(--accent2)">📞 Calls</h3>
+        <ul>
+          <li>Dial pad / number input</li>
+          <li>Call history</li>
+          <li>Hold / mute</li>
+        </ul>
+      </div>
+      <div class="ui-component">
+        <h3 style="color:#a78bfa">🔢 OTP</h3>
+        <ul>
+          <li>Auto-capture from notifications</li>
+          <li>Display latest code</li>
+          <li>Consume / forward</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot" style="background:var(--accent4)"></div> Command (UI → daemon)</div>
+  <div class="legend-item"><div class="legend-dot" style="background:var(--accent3)"></div> Event (daemon → UI)</div>
+  <div class="legend-item"><div class="legend-dot" style="background:var(--accent)"></div> UI element</div>
+  <div class="legend-item"><div class="legend-dot" style="background:var(--accent2)"></div> Call/action</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#a78bfa"></div> OTP</div>
+</div>
+
+<script>
+  // Expand all toggles by default
+  document.querySelectorAll('.section-toggle').forEach(t => t.classList.remove('collapsed'));
+</script>
+</body>
+</html>

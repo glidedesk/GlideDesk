@@ -380,6 +380,19 @@
     setupSshd: () => invoke('setup_sshd'),
 
     pathsOf: (files) => [...files].map((f) => f.path || f.name).filter(Boolean),
+
+    // BS-52 — AirPlay mirroring
+    airplayDiscover: () => invoke('airplay_discover'),
+    airplayStartPairing: (host, port) => invoke('airplay_start_pairing', { host: String(host || ''), port: Number(port) || 7000 }),
+    airplayStop: () => invoke('airplay_stop'),
+
+    // BS-52 — WDA iPhone control
+    wdaConnect: (url, udid) => invoke('wda_connect', { url: String(url || ''), udid: String(udid || '') }),
+    wdaDisconnect: (sid) => invoke('wda_disconnect', { sid: String(sid || '') }),
+    wdaTap: (sid, x, y) => invoke('wda_tap', { sid: String(sid || ''), x: Number(x), y: Number(y) }),
+    wdaSwipe: (sid, fromX, fromY, toX, toY, dur) => invoke('wda_swipe', { sid: String(sid || ''), fromX: Number(fromX), fromY: Number(fromY), toX: Number(toX), toY: Number(toY), duration: Number(dur) || 0.4 }),
+    wdaType: (sid, text) => invoke('wda_type', { sid: String(sid || ''), text: String(text || '').slice(0, 500) }),
+    wdaButton: (sid, btn) => invoke('wda_button', { sid: String(sid || ''), button: String(btn || 'home') }),
   };
 
   window.glidedesk = api;

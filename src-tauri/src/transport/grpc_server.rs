@@ -1149,4 +1149,86 @@ mod tests {
         assert_eq!(dec_c.text.as_deref(), Some("hello grpc"));
         assert_eq!(dec_c.ts, Some(42));
     }
+
+    // BS-27 exit criteria: unauthenticated packets are rejected before dispatch.
+    #[test]
+    fn hello_without_token_returns_unauthenticated() {
+        let state = AppState::new();
+        let pending = Arc::new(RwLock::new(None));
+        let outcome =
+            grpc_auth::verify_beam_token("", &crate::transport::tls::LocalTlsIdentity::generate()
+                .expect("identity")
+                .fingerprint_sha256, &state, &pending);
+        assert_eq!(outcome, AuthOutcome::Unauthenticated);
+    }
+
+    #[test]
+    fn hello_with_wrong_token_is_rejected() {
+        let identity =
+            crate::transport::tls::LocalTlsIdentity::generate().expect("generate identity");
+        let state = AppState::new();
+        {
+            let mut s = state.inner.write();
+            s.paired = Some(crate::state::PairedPeer {
+                mac_id: "macpro".to_string(),
+                mac_name: "Mac Pro".to_string(),
+                os: "macos".to_string(),
+                address: None,
+                token: Some("BEAM_AUTH_V1:real_secret:deadbeef".to_string()),
+                tls_fingerprint: Some(identity.fingerprint_sha256.clone()),
+            });
+        }
+        let pending = Arc::new(RwLock::new(None));
+        let outcome =
+            grpc_auth::verify_beam_token("BEAM_AUTH_V1:wrong:deadbeef", &identity.fingerprint_sha256, &state, &pending);
+        assert!(matches!(outcome, AuthOutcome::Rejected(_)));
+    }
+
+    // BS-27 exit criteria: self-signed cert fingerprint mismatch drops the TLS connection.
+    #[test]
+    fn tls_fingerprint_mismatch_rejects_connection() {
+        use crate::transport::tls::{create_pinned_client_config, LocalTlsIdentity};
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        crate::transport::tls::ensure_crypto_provider();
+
+        let server_identity =
+            LocalTlsIdentity::generate().expect("generate server identity for mismatch test");
+        let client_cfg = Arc::new(create_pinned_client_config(
+            // Completely wrong 32-byte hex fingerprint.
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        ));
+        let connector = TlsConnector::from(client_cfg);
+
+        let server_cfg = Arc::new(server_identity.server_config().expect("server config"));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            let srv = tokio::spawn(async move {
+                let mut accepted = 0u32;
+                while accepted < 1 {
+                    if let Ok((stream, _)) = listener.accept().await {
+                        accepted += 1;
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            let _ = acc.accept(stream).await;
+                        });
+                    }
+                }
+            });
+
+            let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::try_from("localhost").unwrap();
+            let res = connector.connect(name, stream).await;
+            assert!(res.is_err(), "fingerprint mismatch must drop the TLS connection");
+
+            let _ = srv.await;
+        });
+    }
 }

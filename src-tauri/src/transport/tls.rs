@@ -300,6 +300,26 @@ pub fn format_beam_auth_token(pairing_token: &str, fingerprint_sha256: &str) -> 
     format!("BEAM_AUTH_V1:{}:{}", pairing_token, clean_fp)
 }
 
+/// Return the host/port pair for a peer address, stripping any scheme prefix.
+pub fn parse_host_port(target_addr: &str) -> (String, u16) {
+    let clean = target_addr.trim();
+    let without_scheme = clean
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if let Some(idx) = without_scheme.rfind(':') {
+        let (h, p) = without_scheme.split_at(idx);
+        let port = p[1..].parse::<u16>().unwrap_or(DEFAULT_PORT);
+        (h.to_string(), port)
+    } else {
+        (without_scheme.to_string(), DEFAULT_PORT)
+    }
+}
+
+pub const DEFAULT_PORT: u16 = 47800;
+
 #[cfg(test)]
 mod tests {
     use super::*;

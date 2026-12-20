@@ -11,7 +11,7 @@
 'use strict';
 
 (function () {
-  const t = (k, v) => I18n.t(k, v);
+  const t = (k, v) => (window.I18n ? I18n.t(k, v) : k);
   const plat = /^Mac/.test(navigator.platform) ? 'mac' : /^Win/.test(navigator.platform) ? 'win' : 'linux';
   // Standard Gamepad buttons → remote.pad bits 0..13: A B X Y LB RB Back Start L3 R3 Up Down Left Right.
   const BTN = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
