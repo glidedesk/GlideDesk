@@ -5457,7 +5457,7 @@ impl NetworkManager {
         let session_id = target_addr.to_string();
         let peer_id_holder = Arc::new(RwLock::new(None));
         let authenticated = Arc::new(RwLock::new(false));
-        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(2048);
+        let out_tx = mpsc::channel::<WireMessage>(2048).0;
 
         if use_grpc {
             match crate::transport::grpc_client::GrpcClient::dial(
