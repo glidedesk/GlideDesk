@@ -44,7 +44,7 @@ pub enum SessionState {
         session_id: String,
         timing_port: u16,
         control_port: u16,
-    },
+    }
 }
 
 impl SessionState {
@@ -53,19 +53,19 @@ impl SessionState {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(SessionState::Active { .. }, self)
+        matches!(self, SessionState::Active { .. })
     }
 }
 
 #[derive(Clone)]
 pub struct AirPlayReceiver {
-    state: parking_lot::Mutex<SessionState>,
+    state: std::sync::Arc<parking_lot::Mutex<SessionState>>,
 }
 
 impl AirPlayReceiver {
     pub fn new() -> Self {
         Self {
-            state: parking_lot::Mutex::new(SessionState::Idle),
+            state: std::sync::Arc::new(parking_lot::Mutex::new(SessionState::Idle)),
         }
     }
 
@@ -79,7 +79,7 @@ impl AirPlayReceiver {
     }
 
     pub fn has_active_session(&self) -> bool {
-        matches!(self.state.lock(), SessionState::Active { .. })
+        matches!(&*self.state.lock(), SessionState::Active { .. })
     }
 
     pub fn stop_session(&self) {
@@ -239,8 +239,7 @@ mod tests {
 
     #[test]
     fn parse_headers_extracts_lowercase_keys() {
-        let r = AirPlayReceiver::new();
-        let hdrs = r.parse_headers("Content-Type: application/x-apple-binary-plist\nApple-Device-ID: abc123\n");
+        let hdrs = AirPlayReceiver::parse_headers("Content-Type: application/x-apple-binary-plist\nApple-Device-ID: abc123\n");
         assert_eq!(hdrs.get("content-type").map(String::as_str), Some("application/x-apple-binary-plist"));
         assert_eq!(hdrs.get("apple-device-id").map(String::as_str), Some("abc123"));
         assert!(hdrs.get("missing").is_none());

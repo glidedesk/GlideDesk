@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use parking_lot::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoConfig {
     pub width: u32,
     pub height: u32,
@@ -15,7 +15,7 @@ pub struct VideoConfig {
     pub pps: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioConfig {
     pub sample_rate: u32,
     pub channels: u16,

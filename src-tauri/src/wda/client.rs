@@ -31,7 +31,7 @@ pub enum WdaError {
 }
 
 impl WdaError {
-    pub fn http(s: impl Into<String>) -> Self { Self::Http(s.into()) }
+    pub fn http(e: reqwest::Error) -> Self { Self::Http(e.to_string()) }
     pub fn remote(s: impl Into<String>) -> Self { Self::Remote(s.into()) }
     pub fn not_connected(s: impl Into<String>) -> Self { Self::NotConnected(s.into()) }
     pub fn transport(s: impl Into<String>) -> Self { Self::Transport(s.into()) }
