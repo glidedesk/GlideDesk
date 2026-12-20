@@ -28,7 +28,6 @@ import com.glidedesk.proto.KvmHome
 import com.glidedesk.proto.KvmNext
 import com.glidedesk.proto.KvmLock
 import com.glidedesk.proto.KvmLayout
-import com.glidedesk.proto.KvmCaps
 import com.glidedesk.proto.KvmInput
 import com.glidedesk.proto.MouseMove
 import com.glidedesk.proto.MouseButton
@@ -70,9 +69,11 @@ import com.glidedesk.proto.OkMsg
 import com.glidedesk.proto.FileItem
 import org.json.JSONObject
 import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import android.util.Log
 
 private const val FALLBACK_MS = 5000L
 private const val ANSWERING_MS = 3000L
@@ -118,6 +119,7 @@ class Link(
     private var lastRx = 0L
     private var lastCode: String? = null
     private var pinger: ScheduledFuture<*>? = null
+    private var pairTimer: ScheduledFuture<*>? = null
     private var resumeKey = ""
     private var pending: GrpcSession? = null
     private var pendingAddress = ""
@@ -125,7 +127,7 @@ class Link(
     var bleRx: () -> Long = { 0L }
     @Volatile private var fxToken = ""
     @Volatile private var fxPlain: Fx.Plain? = null
-    private var fxClient: Pair<String, OkHttpClient>? = null
+    private var fxClient: Pair<String, okhttp3.OkHttpClient>? = null
 
     private fun run(block: () -> Unit) = exec.execute { try { block() } catch (e: Exception) { Log.e("GlideDesk", "link", e) } }
 
@@ -251,12 +253,15 @@ class Link(
         return addr to h.port
     }
 
-    fun https(): OkHttpClient? {
+    // gRPC: no separate alt socket needed; BLE uses the same session with resume
+    fun dropAlt() {}
+
+    fun https(): okhttp3.OkHttpClient? {
         val fp = host?.fp ?: return null
         return client(fp).newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).writeTimeout(0, TimeUnit.MILLISECONDS).build()
     }
 
-    class Fx(val base: String, val token: String, val client: OkHttpClient, val address: String, val plain: Plain?) {
+    class Fx(val base: String, val token: String, val client: okhttp3.OkHttpClient, val address: String, val plain: Plain?) {
         class Plain(val port: Int, val token: String)
     }
 
@@ -595,7 +600,6 @@ class Link(
             "kvm.next" -> p.kvmNext = KvmNext.newBuilder().setRoute(m.optString("route","")).setTo(m.optString("to","")).setOffset(m.optDouble("offset",0.0)).build()
             "kvm.lock" -> p.kvmLock = KvmLock.newBuilder().setOn(m.optBoolean("on",false)).build()
             "kvm.layout" -> p.kvmLayout = KvmLayout.newBuilder().setSide(m.optString("side","")).setAlong(m.optDouble("along",0.0)).setScreenW(m.optDouble("sw",0.0)).setScreenH(m.optDouble("sh",0.0)).build()
-            "kvm.caps" -> p.kvmCaps = KvmCaps.newBuilder().setOn(m.optBoolean("on",false)).setNumLock(m.optBoolean("num_lock",false)).build()
             // Clipboard
             "clip" -> p.clipSet = ClipSet.newBuilder().setText(m.optString("text","")).setTimestamp(m.optLong("ts",0)).setOrigin(m.optString("o","")).build()
             "clip.policy" -> p.notifPolicy = NotifPolicy.newBuilder().setAccept(m.optBoolean("accept",false)).build()
@@ -604,104 +608,28 @@ class Link(
             // Screen
             "screen.state" -> p.screenState = ScreenState.newBuilder().setOn(m.optBoolean("on",false)).setMode(m.optString("mode","")).setRemote(m.optBoolean("remote",false)).build()
             "screen.ctl" -> p.screenCtl = ScreenCtl.newBuilder().setShare(m.optBoolean("on",false)).setMode(m.optString("mode","")).setClose(m.optBoolean("close",false)).build()
-            // Files (desktop)
-            "files.batch" -> {
-                val items = m.optJSONArray("d") ?: org.json.JSONArray()
-                val protoItems = ArrayList<FileItem>()
-                for (i in 0 until items.length()) {
-                    val it = items.getJSONObject(i)
-                    protoItems.add(FileItem.newBuilder().setFileId(it.optString("file_id","")).setName(it.optString("name","")).setSize(it.optLong("size",0)).build())
-                }
-                p.filesBatch = FilesBatch.newBuilder().setBatchId(m.optString("batch_id","")).setTarget(m.optString("target","")).setTotalBytes(m.optLong("total_bytes",0)).addAllBatchFiles(protoItems).build()
-            }
-            "files.chunk" -> p.filesChunk = FilesChunk.newBuilder().setBatchId(m.optString("batch_id","")).setFileId(m.optString("file_id","")).setOffset(m.optLong("offset",0)).setLength(m.optInt("len",0)).build()
-            "files.done" -> p.filesDone = FilesDone.newBuilder().setBatchId(m.optString("batch_id","")).setFileId(m.optString("file_id","")).setPath(m.optString("path","")).build()
-            "file.offer" -> p.fileOffer = FileOffer.newBuilder().setId(m.optString("id","")).setName(m.optString("name","")).setSize(m.optLong("size",0)).setDrop(m.optString("drop","")).setBatch(m.optString("batch","")).setRelPath(m.optString("rel","")).setIndex(m.optInt("index",0)).setCount(m.optInt("count",0)).build()
-            "file.accept" -> p.fileAccept = FileAccept.newBuilder().setId(m.optString("id","")).build()
-            "file.refuse" -> p.fileRefuse = FileRefuse.newBuilder().setId(m.optString("id","")).setWhy(m.optString("why","")).build()
-            "file.end" -> p.fileEnd = FileEnd.newBuilder().setId(m.optString("id","")).setSha256(m.optString("sha256","")).build()
-            "file.cancel" -> p.fileCancel = FileCancel.newBuilder().setBatchId(m.optString("batch_id","")).setPause(m.optBoolean("pause",false)).build()
-            "file.pull" -> p.filePull = FilePull.newBuilder().setId(m.optString("id","")).setFailed(m.optBoolean("failed",false)).build()
-            // Phone files (same proto types, different JSON keys)
-            "fclip.offer" -> p.fileOffer = FileOffer.newBuilder().setId(m.optString("id","")).setName(m.optString("name","")).setSize(m.optLong("bytes",0)).setDrop(m.optString("drop","")).setBatch(m.optString("batch","")).setRelPath(m.optString("rel","")).setIndex(m.optInt("index",0)).setCount(m.optInt("files",0)).build()
-            "fclip.paste" -> p.fileAccept = FileAccept.newBuilder().setId(m.optString("id","")).build()
-            "fclip.gone" -> p.fileRefuse = FileRefuse.newBuilder().setId(m.optString("id","")).build()
-            // Notifications / hub
-            "notif.policy" -> p.notifPolicy = NotifPolicy.newBuilder().setAccept(m.optBoolean("accept",false)).build()
-            "notif.action" -> p.notifAction = NotifAction.newBuilder().setId(m.optString("id","")).setText(m.optString("text","")).build()
-            "hub.policy" -> p.hubPolicy = HubPolicyMessage.newBuilder().setCalls(m.optBoolean("calls",false)).setMessages(m.optBoolean("messages",false)).setMedia(m.optBoolean("media",false)).setFiles(m.optBoolean("files",false)).setBt(m.optBoolean("bt",false)).build()
-            "hub.state" -> p.hubState = HubStateMessage.newBuilder().setOpens(m.optBoolean("opens",false)).build()
-            "hub.ask" -> p.hubAsk = HubAskMessage.newBuilder().setWhat(m.optString("what","")).build()
-            "hub.set" -> p.hubSet = HubSetMessage.newBuilder().setWhat(m.optString("what","")).setOn(m.optBoolean("on",false)).build()
-            "hub.bt" -> p.hubBt = HubBtMessage.newBuilder().setAddress(m.optString("address","")).setUnpair(m.optBoolean("unpair",false)).build()
-            // Calls
-            "call.state" -> p.callState = CallStateMessage.newBuilder().setState(m.optString("state","")).setNumber(m.optString("number","")).setName(m.optString("name","")).setSince(m.optLong("since",0)).build()
-            "call.do" -> p.callDo = CallDoMessage.newBuilder().setAction(m.optString("a","")).setNumber(m.optString("number","")).setOn(m.optBoolean("on",false)).build()
-            "call.done" -> p.callDone = CallDoneMessage.newBuilder().setAction(m.optString("a","")).setOk(m.optBoolean("ok",false)).build()
-            "call.log" -> p.callLog = CallLogMessage.newBuilder().setCount(m.optInt("count",0)).build()
-            // Messages
-            "sms.threads" -> p.smsThreads = SmsThreadsMessage.newBuilder().setLimit(m.optInt("limit",0)).build()
-            "sms.thread" -> p.smsThread = SmsThreadMessage.newBuilder().setId(m.optString("id","")).setBefore(m.optLong("before",0)).setLimit(m.optInt("limit",0)).setMore(m.optBoolean("more",false)).build()
-            "sms.send" -> p.smsSend = SmsSendMessage.newBuilder().setTo(m.optString("to","")).setBody(m.optString("body","")).setRef(m.optString("ref","")).build()
-            "sms.new" -> p.smsNew = SmsNewMessage.newBuilder().setThread(m.optString("thread","")).setMessage(m.optString("msg","")).build()
-            // Contacts / media / FS
-            "contacts" -> p.contacts = ContactsMessage.newBuilder().setQuery(m.optString("query","")).setLimit(m.optInt("limit",0)).build()
-            "media.list" -> p.mediaList = MediaListMessage.newBuilder().setKind(m.optString("kind","")).setBefore(m.optString("before","")).setLimit(m.optInt("limit",0)).build()
-            "media.thumb" -> p.mediaThumb = MediaThumbMessage.newBuilder().addAllIds(emptyList()).build()
-            "media.save" -> p.mediaSave = MediaSaveMessage.newBuilder().addAllIds(emptyList()).build()
-            "media.delete" -> p.mediaDelete = MediaDeleteMessage.newBuilder().addAllIds(emptyList()).build()
-            "fs.list" -> p.fsList = FsListMessage.newBuilder().setPath(m.optString("path","")).setHidden(m.optBoolean("hidden",false)).build()
-            "fs.do" -> p.fsDo = FsDoMessage.newBuilder().setAction(m.optString("action","")).setPath(m.optString("path","")).setName(m.optString("name","")).build()
-            "fs.save" -> p.fsSave = FsSaveMessage.newBuilder().build()
-            "fs.expect" -> p.fsExpect = FsExpectMessage.newBuilder().setBatch(m.optString("batch","")).setPath(m.optString("path","")).build()
             // Shared folders
             "share.offer" -> p.sharedFolder = SharedFolder.newBuilder().setOn(m.optBoolean("on",false)).setPort(m.optInt("port",0)).setSecret(m.optString("secret","")).setName(m.optString("name","")).build()
-            "share.set" -> p.sharedFolder = SharedFolder.newBuilder().setServe(m.optBoolean("serve",false)).build()
+            "share.set" -> p.sharedFolder = SharedFolder.newBuilder().setOn(m.optBoolean("serve",false)).setPort(m.optInt("port",0)).setSecret(m.optString("secret","")).setName(m.optString("name","")).build()
             // ReZume
             "rz.policy" -> p.rezumeAction = RezumeAction.newBuilder().setOn(m.optBoolean("on",false)).build()
             "rz.clear" -> p.rezumeAction = RezumeAction.newBuilder().setOn(false).build()
             "rz.take" -> p.rezumeAction = RezumeAction.newBuilder().setOn(true).build()
             "rz.done" -> p.okMsg = OkMsg.newBuilder().setOk(m.optBoolean("ok",false)).build()
-            "rz.offer" -> p.rezumeOffer = RzOfferMessage.newBuilder().setId(m.optString("id","")).setTitle(m.optString("title","")).setApp(m.optString("app","")).build()
             // Mesh
-            "mesh.roster" -> p.meshRoster = MeshRoster.newBuilder().addAllPeers(buildList {
+            "mesh.roster" -> {
                 val peers = m.optJSONArray("peers")
-                if (peers != null) for (i in 0 until peers.length()) add(peers.getString(i))
-            }).build()
-            "mesh.hello" -> p.meshHello = MeshHello.newBuilder().setToken(m.optString("token","")).build()
-            "mesh.stamps" -> p.meshStamps = MeshStamps.newBuilder().addAllPeers(buildList {
-                val d = m.optJSONArray("d")
-                if (d != null) for (i in 0 until d.length()) add(d.getString(i))
-            }).build()
-            // Audio
-            "phone.sound" -> {
-                val pArr = m.optJSONArray("p")
-                val data = if (pArr != null && pArr.length() > 0) {
-                    val sb2 = StringBuilder()
-                    for (i in 0 until pArr.length()) sb2.append(pArr.getInt(i).toChar())
-                    com.google.protobuf.ByteString.copyFrom(sb2.toString().toByteArray())
-                } else com.google.protobuf.ByteString.EMPTY
-                p.audioFrame = AudioFrame.newBuilder().setData(data).setPts(m.optLong("pts",0)).setCodec(m.optString("codec","")).build()
+                val list = ArrayList<String>()
+                if (peers != null) for (i in 0 until peers.length()) list.add(peers.getString(i))
+                p.meshRoster = MeshRoster.newBuilder().addAllPeers(list).build()
             }
-            "phone.sound.want" -> p.audioPolicy = AudioPolicyMessage.newBuilder().setAccept(m.optBoolean("accept",false)).build()
-            // Chat
-            "chat" -> p.chatMessage = ChatMessage.newBuilder().setId(m.optString("id","")).setText(m.optString("text","")).setTimestamp(m.optLong("ts",0)).build()
-            // Terminal
-            "terminal" -> p.terminalRequest = TerminalRequest.newBuilder().setVk(m.optInt("vk",0)).setDown(m.optBoolean("down",false)).setExtended(m.optBoolean("extended",false)).build()
-            // Apps
-            "apps.want" -> p.appsWant = AppsWant.newBuilder().build()
-            "apps.list" -> p.appsList = AppsList.newBuilder().setApps(m.optBoolean("apps",false)).build()
-            "apps.launch" -> p.appsLaunch = AppsLaunch.newBuilder().setName(m.optString("name","")).setId(m.optString("id","")).build()
-            // Drag policy — proto type not yet defined
-            // "drag.policy" → no protobuf body yet
-            // Remote / pointer — proto types not yet defined; server decodes by PacketType header
-            // "remote.hello" and "remote.release" → no protobuf body yet
-            // Phone info/wake — proto types not yet defined
-            // "phone.info" and "phone.wake" → no protobuf body yet
-            // Shared folder set
-            "share.set" -> p.sharedFolder = SharedFolder.newBuilder().setServe(m.optBoolean("serve",false)).build()
-            // Unmapped types: server will decode by PacketType header, no oneof body
-            else -> {}
+            "mesh.hello" -> p.meshHello = MeshHello.newBuilder().setToken(m.optString("token","")).build()
+            "mesh.stamps" -> {
+                val d = m.optJSONArray("d")
+                val list = ArrayList<String>()
+                if (d != null) for (i in 0 until d.length()) list.add(d.getString(i))
+                p.meshStamps = MeshStamps.newBuilder().addAllPeers(list).build()
+            }
         }
         b.payload = p.build().toByteString()
         return b.build()
@@ -732,18 +660,18 @@ class Link(
 
     // ---- OkHttp (still needed for https() and fx() fast-file client) ----
 
-    private fun client(pinFp: String?): OkHttpClient {
+    private fun client(pinFp: String?): okhttp3.OkHttpClient {
         val trust = object : javax.net.ssl.X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out javax.net.ssl.X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out javax.net.ssl.X509Certificate>, authType: String?) {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
                 val fp = Proto.sha256(chain[0].encoded).hex()
                 seenFp = fp
                 if (pinFp != null && fp != pinFp) throw CertificateException("identity changed")
             }
-            override fun getAcceptedIssuers(): Array<javax.net.ssl.X509Certificate> = arrayOf()
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
         }
         val ssl = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-        return OkHttpClient.Builder()
+        return okhttp3.OkHttpClient.Builder()
             .sslSocketFactory(ssl.socketFactory, trust)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(5, TimeUnit.SECONDS)
