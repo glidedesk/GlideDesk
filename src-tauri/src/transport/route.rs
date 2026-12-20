@@ -62,10 +62,14 @@ pub struct RoutePicker;
 
 impl RoutePicker {
     pub fn pick(candidates: &[RouteCandidate]) -> SelectedRoute {
-        // Priority 1: Direct TCP
+        // Priority 1: Direct TCP (gRPC on DEFAULT_PORT+2 if peer supports it, else WebSocket port)
         if let Some(c) = candidates.iter().find(|c| c.mode == RouteMode::DirectTcp && c.available) {
-            let endpoint = format!("{}:{}", c.target_addr.as_deref().unwrap_or("127.0.0.1"), c.port.unwrap_or(47802));
-            log::info!("ROUTE_PICK mode=directTCP reason={}", c.reason);
+            let base_port = c.port.unwrap_or(crate::network::DEFAULT_PORT);
+            // Use gRPC port (DEFAULT_PORT+2) when the route explicitly selects gRPC, else
+            // the legacy WebSocket port (DEFAULT_PORT+2 was previously 47802 for WebSocket
+            // extensions; now 47802 is no longer special — gRPC lives on DEFAULT_PORT+2).
+            let endpoint = format!("{}:{}", c.target_addr.as_deref().unwrap_or("127.0.0.1"), base_port);
+            log::info!("ROUTE_PICK mode=directTCP reason={} endpoint={}", c.reason, endpoint);
             return SelectedRoute {
                 mode: RouteMode::DirectTcp,
                 endpoint,

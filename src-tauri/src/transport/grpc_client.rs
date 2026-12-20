@@ -11,7 +11,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 use tonic::Request;
 
-use crate::network::{HeartbeatTracker, WireMessage};
+use crate::network::WireMessage;
 use crate::proto::v1::glide_desk_control_client::GlideDeskControlClient;
 use crate::proto::v1::packet_payload::Body;
 use crate::proto::v1::{Envelope, Hello, PacketPayload, PacketType};
@@ -28,13 +28,16 @@ pub struct GrpcClient {
 }
 
 impl GrpcClient {
+    /// Dial the peer over gRPC HTTP/2, send the HELLO envelope, and return the client
+    /// together with the inbound `Envelope` streaming response so the caller can drive
+    /// the receive loop and dispatch each inbound packet via `MeshServer::dispatch_incoming`.
     pub async fn dial(
         target_addr: &str,
         tls_fingerprint: Option<&str>,
         local_id: String,
         local_name: String,
         token: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, tonic::Streaming<Envelope>), String> {
         let decision = tls::decide_client_transport(target_addr, tls_fingerprint, false)?;
 
         let (host, port) = match decision {
@@ -90,8 +93,9 @@ impl GrpcClient {
             .session(Request::new(ReceiverStream::new(env_rx)))
             .await
             .map_err(|e| format!("gRPC session establishment failed: {}", e))?;
-        let mut rx_stream = response.into_inner();
+        let rx_stream = response.into_inner();
 
+        // Spawn the outbound pump: WireMessage → Envelope → gRPC session RPC.
         let local_id_out = local_id.clone();
         let env_tx_out = env_tx.clone();
         tokio::spawn(async move {
@@ -104,29 +108,17 @@ impl GrpcClient {
             }
         });
 
-        tokio::spawn(async move {
-            let mut tracker = HeartbeatTracker::new();
-            while let Some(result) = rx_stream.next().await {
-                match result {
-                    Ok(_envelope) => {
-                        tracker.record_ping();
-                    }
-                    Err(e) => {
-                        log::warn!("[GrpcClient] Stream error: {}", e);
-                        break;
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            local_id,
-            local_name,
-            peer_id: Arc::new(RwLock::new(None)),
-            authenticated: Arc::new(RwLock::new(false)),
-            out_tx,
-            peer_addr: format!("{}:{}", host, port),
-        })
+        Ok((
+            Self {
+                local_id,
+                local_name,
+                peer_id: Arc::new(RwLock::new(None)),
+                authenticated: Arc::new(RwLock::new(false)),
+                out_tx,
+                peer_addr: format!("{}:{}", host, port),
+            },
+            rx_stream,
+        ))
     }
 
     pub fn sender(&self) -> mpsc::Sender<WireMessage> {

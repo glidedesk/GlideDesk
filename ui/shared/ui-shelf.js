@@ -8,6 +8,7 @@
 'use strict';
 (function () {
   const NS = 'http://www.w3.org/2000/svg';
+  const t = (k, v) => (window.I18n ? I18n.t(k, v) : k);
   function svg(tag, attrs, kids = []) {
     const e = document.createElementNS(NS, tag);
     for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
@@ -44,21 +45,21 @@
   }
 
   UI.shelfTab = function (api) {
-    const shake = UI.switch((v) => api.setFiles({ shelf: v }), { label: I18n.t('Shake to open') });
+    const shake = UI.switch((v) => api.setFiles({ shelf: v }), { label: t('Shake to open') });
     shake.el.classList.add('local-setting'); // this computer's own: on or off with nothing connected (shared/feature-art.js)
-    const open = UI.button(I18n.t('Open the shelf'), () => api.showFileShelf('shelf'), 'small');
-    const recent = UI.button(I18n.t('Recently received'), () => api.showFileShelf('recent'), 'small');
+    const open = UI.button(t('Open the shelf'), () => api.showFileShelf('shelf'), 'small');
+    const recent = UI.button(t('Recently received'), () => api.showFileShelf('recent'), 'small');
     const demo = UI.el('div', { class: 'shelf-demo-wrap' }, [drawing()]);
     const steps = UI.el('ul', { class: 'shelf-steps' }, [
-      I18n.t('Drag a file and shake it: the shelf opens under the pointer'),
-      I18n.t('Drop files on it to keep them at hand, then drag them out where they go'),
-      I18n.t('Right-click a file for Copy, Copy to… and Move to…'),
-      I18n.t('Drop on a device in the share corner to send it to its Downloads'),
+      t('Drag a file and shake it: the shelf opens under the pointer'),
+      t('Drop files on it to keep them at hand, then drag them out where they go'),
+      t('Right-click a file for Copy, Copy to… and Move to…'),
+      t('Drop on a device in the share corner to send it to its Downloads'),
     ].map((text) => UI.el('li', { text })));
-    const card = UI.card(I18n.t('File Shelf'), [
+    const card = UI.card(t('File Shelf'), [
       demo, steps,
-      UI.row(I18n.t('Shake to open'), I18n.t('Off: nothing watches the pointer'), [shake.el]),
-      UI.row(I18n.t('The shelf'), '', [open, recent]),
+      UI.row(t('Shake to open'), t('Off: nothing watches the pointer'), [shake.el]),
+      UI.row(t('The shelf'), '', [open, recent]),
     ], { cls: 'keep-on' });
     return {
       card,

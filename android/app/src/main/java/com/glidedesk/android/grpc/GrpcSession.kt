@@ -30,6 +30,7 @@ class GrpcSession(
     private var channel: ManagedChannel? = null
     private var requestObserver: StreamObserver<Envelope>? = null
 
+    @Volatile var connecting: Boolean = false; private set
     @Volatile var connected: Boolean = false; private set
 
     fun connect() {
@@ -42,22 +43,26 @@ class GrpcSession(
             .keepAliveWithoutCalls(true)
             .build()
         channel = ch
+        connecting = true
 
         val stub = GlideDeskControlGrpc.newStub(ch)
         val reqObs = stub.session(object : StreamObserver<Envelope> {
             override fun onNext(value: Envelope) {
                 if (value.type == PacketType.PKT_WELCOME) {
+                    connecting = false
                     connected = true
                 }
                 onEnvelope(value)
             }
 
             override fun onError(t: Throwable) {
+                connecting = false
                 connected = false
                 onClosed(t)
             }
 
             override fun onCompleted() {
+                connecting = false
                 connected = false
                 onClosed(null)
             }
@@ -94,6 +99,7 @@ class GrpcSession(
     }
 
     fun close() {
+        connecting = false
         connected = false
         try {
             requestObserver?.onNext(

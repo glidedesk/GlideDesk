@@ -3,6 +3,7 @@
 // Replaces Node.js WebSocket with native async Tokio + Tungstenite (zero-GC latency, bounded backpressure).
 
 use crate::state::{AppState, PeerInfo};
+use crate::proto::v1 as proto_gen;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::accept_async;
+use crate::transport::route::select_transport;
 
 pub const DEFAULT_PORT: u16 = 47800;
 pub const DISCOVERY_PORT: u16 = 47801;
@@ -5442,6 +5444,152 @@ impl NetworkManager {
         };
 
         let allow_plaintext = self.state.inner.read().net.allow_plaintext;
+
+        // Decide transport: gRPC (preferred) or WebSocket fallback.
+        // We don't know the peer's gRPC support ahead of time, so we try gRPC first when
+        // grpc_preferred is on (the default), and fall back to WebSocket if the connect fails.
+        let use_grpc = {
+            let s = self.state.inner.read();
+            s.net.grpc_preferred
+        };
+
+        let resolved_addr = resolve_dial_addr(target_addr)?;
+        let session_id = target_addr.to_string();
+        let peer_id_holder = Arc::new(RwLock::new(None));
+        let authenticated = Arc::new(RwLock::new(false));
+        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(2048);
+
+        if use_grpc {
+            match crate::transport::grpc_client::GrpcClient::dial(
+                target_addr,
+                stored_fp.as_deref(),
+                self.local_id.clone(),
+                self.local_name.clone(),
+                saved_token.as_deref(),
+            )
+            .await
+            {
+                Ok((grpc_client, mut rx_stream)) => {
+                    log::info!("[Net] gRPC session established to {}", target_addr);
+
+                    {
+                        let mut guard = self.active_clients.write();
+                        guard.insert(
+                            session_id.clone(),
+                            ActiveClientSession {
+                                id: session_id.clone(),
+                                peer_id: Arc::clone(&peer_id_holder),
+                                peer_addr: resolved_addr,
+                                tx: out_tx.clone(),
+                                authenticated: Arc::clone(&authenticated),
+                                outbound: true,
+                            },
+                        );
+                    }
+
+                    let app = self.app.clone();
+                    let state = self.state.clone();
+                    let clients_lock = Arc::clone(&self.active_clients);
+                    let pid_holder = Arc::clone(&peer_id_holder);
+                    let pending_pair = Arc::clone(&self.pending_pair);
+                    let local_id = self.local_id.clone();
+                    let local_name = self.local_name.clone();
+                    let tls_fingerprint = self.tls_identity.fingerprint_sha256.clone();
+                    let client_tx = out_tx.clone();
+
+                    tauri::async_runtime::spawn(async move {
+                        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+                        let mut tracker = HeartbeatTracker::new();
+
+                        loop {
+                            tokio::select! {
+                                _ = heartbeat.tick() => {
+                                    if tracker.is_stale() {
+                                        log::warn!("[Net] gRPC peer {} heartbeat timeout", session_id);
+                                        break;
+                                    }
+                                }
+                                envelope_res = rx_stream.next() => {
+                                    match envelope_res {
+                                        Some(Ok(env)) => {
+                                            tracker.record_ping();
+                                            if env.r#type == proto_gen::PacketType::PktBye as i32 {
+                                                break;
+                                            }
+                                            let wire_msg = match crate::transport::grpc_server::envelope_to_wire(&env, &local_id, &local_name, &tls_fingerprint) {
+                                                Ok(m) => m,
+                                                Err(e) => {
+                                                    log::warn!("[Net] gRPC envelope decode failed: {}", e);
+                                                    continue;
+                                                }
+                                            };
+                                            let is_bye = wire_msg.t == "bye";
+                                            MeshServer::dispatch_incoming(
+                                                &wire_msg,
+                                                &resolved_addr,
+                                                &app,
+                                                &state,
+                                                &pid_holder,
+                                                &pending_pair,
+                                                &authenticated,
+                                                Some(&clients_lock),
+                                                &client_tx,
+                                                &local_id,
+                                                &local_name,
+                                                &tls_fingerprint,
+                                            ).await;
+                                            if is_bye {
+                                                break;
+                                            }
+                                        }
+                                        Some(Err(e)) => {
+                                            log::warn!("[Net] gRPC stream error from {}: {}", session_id, e);
+                                            break;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+
+                        // Cleanup — mirrors the WebSocket session teardown below.
+                        log::debug!("[Net] gRPC session {} ended", session_id);
+                        let was_driving = state.inner.read().input == "driving";
+                        let recorded_peer_id = pid_holder.read().clone();
+                        {
+                            let mut guard = clients_lock.write();
+                            guard.remove(&session_id);
+                        }
+                        if let Some(ref pid) = recorded_peer_id {
+                            state.remove_client(pid);
+                        }
+                        state.remove_client(&session_id);
+                        state.remove_client(&resolved_addr.ip().to_string());
+                        if let Some(net) = app.try_state::<NetworkManager>() {
+                            net.broadcast_roster();
+                        }
+                        crate::kvm::NativeInputInjector::release_all_keys();
+                        if was_driving {
+                            crate::kvm::NativeInputInjector::recenter_local_cursor();
+                        }
+                        let snap = state.snapshot();
+                        let _ = app.emit("state-change", &snap);
+                        let window_reg = app.state::<crate::window_manager::ParkedWindowRegistry>();
+                        let restored = window_reg.restore_all();
+                        if !restored.is_empty() {
+                            log::info!("[WindowHandoff] gRPC disconnect: restored {} parked window(s)", restored.len());
+                        }
+                    });
+
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("[Net] gRPC dial to {} failed ({}); falling back to WebSocket", target_addr, e);
+                }
+            }
+        }
+
+        // WebSocket fallback path (always available).
         let (ws, established_fp) = dial_peer_client(
             target_addr,
             stored_fp.as_deref(),

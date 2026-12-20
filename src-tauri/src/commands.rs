@@ -1966,6 +1966,117 @@ pub fn push_state(app: &AppHandle, state: &AppState) {
     let _ = app.emit("state-change", &snapshot);
 }
 
+// ---------------------------------------------------------------------------
+// BS-52 — AirPlay mirroring + WDA iPhone control
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn airplay_discover() -> Result<Vec<crate::airplay::AirPlayDevice>, String> {
+    use crate::airplay::discovery::AirPlayDiscovery;
+    use std::time::Duration;
+    let services = AirPlayDiscovery::collect(Duration::from_secs(3)).await;
+    Ok(services.into_iter().map(|s| s.to_airplay_device()).collect())
+}
+
+#[tauri::command]
+pub async fn airplay_start_pairing(
+    host: String,
+    port: u16,
+    app: AppHandle,
+) -> Result<(), String> {
+    use crate::airplay::{AirPlayManager, StreamStatus};
+    let mgr: tauri::State<'_, AirPlayManager> = app.try_state()
+        .ok_or("AirPlay manager not initialised")?;
+    let device = crate::airplay::AirPlayDevice {
+        name: format!("{host}:{port}"),
+        host, port,
+        mac: None, model: None, source_version: None,
+        status_flags: None, features: None,
+        supports_video: true, supports_audio: true, supports_encrypted: false,
+    };
+    mgr.register_device(device);
+    mgr.set_status(StreamStatus::Pairing);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn airplay_stop(app: AppHandle) -> Result<(), String> {
+    use crate::airplay::{AirPlayManager, StreamStatus};
+    let mgr: tauri::State<'_, AirPlayManager> = app.try_state()
+        .ok_or("AirPlay manager not initialised")?;
+    mgr.set_status(StreamStatus::Idle);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn wda_connect(
+    url: String,
+    udid: String,
+    app: AppHandle,
+) -> Result<String, String> {
+    use crate::wda::client::WdaClient;
+    use crate::wda::protocol::WdaEndpoint;
+    let client: tauri::State<'_, WdaClient> = app.try_state()
+        .ok_or("WDA client not initialised")?;
+    let ep = WdaEndpoint { url: url.clone(), udid, connected: true };
+    client.set_endpoint(Some(ep.clone()));
+    let _ = client.status().await.map_err(|e| e.to_string())?;
+    client.create_session(None).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn wda_disconnect(sid: String, app: AppHandle) -> Result<(), String> {
+    let _ = sid;
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn wda_tap(sid: String, x: f64, y: f64, app: AppHandle) -> Result<(), String> {
+    use crate::wda::client::WdaClient;
+    let client: tauri::State<'_, WdaClient> = app.try_state()
+        .ok_or("WDA client not initialised")?;
+    client.tap(&sid, x, y).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn wda_swipe(
+    sid: String,
+    from_x: f64, from_y: f64,
+    to_x: f64, to_y: f64,
+    duration: f64,
+    app: AppHandle,
+) -> Result<(), String> {
+    use crate::wda::client::WdaClient;
+    let client: tauri::State<'_, WdaClient> = app.try_state()
+        .ok_or("WDA client not initialised")?;
+    client.swipe(&sid, from_x, from_y, to_x, to_y, duration).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn wda_type(sid: String, text: String, app: AppHandle) -> Result<(), String> {
+    use crate::wda::client::WdaClient;
+    let client: tauri::State<'_, WdaClient> = app.try_state()
+        .ok_or("WDA client not initialised")?;
+    client.type_text(&sid, text).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn wda_button(sid: String, button: String, app: AppHandle) -> Result<(), String> {
+    use crate::wda::client::WdaClient;
+    use crate::wda::protocol::WdaButton;
+    let client: tauri::State<'_, WdaClient> = app.try_state()
+        .ok_or("WDA client not initialised")?;
+    let btn = match button.as_str() {
+        "home" => WdaButton::Home,
+        "volumeUp" => WdaButton::VolumeUp,
+        "volumeDown" => WdaButton::VolumeDown,
+        "lock" => WdaButton::Lock,
+        _ => return Err(format!("unknown WDA button: {button}")),
+    };
+    client.press_button(&sid, btn).await.map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

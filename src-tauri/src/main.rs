@@ -45,6 +45,8 @@ pub mod rezume;
 pub mod media_playback;
 pub mod wol;
 pub mod platform;
+pub mod airplay;
+pub mod wda;
 
 use media::NativeBridgeManager;
 
@@ -87,6 +89,8 @@ fn main() {
         .manage(phone::PhoneManager::new())
         .manage(camera::CameraManager::new())
         .manage(transport::TransferManager::new())
+        .manage(crate::airplay::AirPlayManager::new())
+        .manage(crate::wda::client::WdaClient::new(crate::wda::client::WdaTransport::Wifi))
         .setup(move |app| {
             let handle = app.handle().clone();
             let sampler_state = setup_state.clone();
@@ -364,6 +368,16 @@ fn main() {
             parity::net_join_hotspot,
             parity::wifi_caps,
             parity::wifi_host_start,
+            // BS-52 — AirPlay + WDA
+            commands::airplay_discover,
+            commands::airplay_start_pairing,
+            commands::airplay_stop,
+            commands::wda_connect,
+            commands::wda_disconnect,
+            commands::wda_tap,
+            commands::wda_swipe,
+            commands::wda_type,
+            commands::wda_button,
             parity::wifi_host_stop,
             parity::wifi_join,
             parity::wifi_leave,
