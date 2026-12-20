@@ -30,7 +30,7 @@ pub enum AirPlayError {
     Unsupported(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AirPlayDevice {
     pub name: String,
     pub host: String,
@@ -86,10 +86,6 @@ impl AirPlayManager {
 
     pub fn current_status(&self) -> StreamStatus {
         self.inner.lock().status.clone()
-    }
-
-    fn set_status(&self, status: StreamStatus) {
-        self.inner.lock().status = status;
     }
 
     pub fn register_device(&self, device: AirPlayDevice) {
