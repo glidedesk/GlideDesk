@@ -11,6 +11,12 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tauri::{AppHandle, State};
 
+use crate::network::WireMessage;
+use crate::proto::v1::{
+    file_transfer_client::FileTransferClient, FileAck, FileChunk, FileOffer, FileRefuse,
+};
+use crate::transport::grpc_server;
+
 pub const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB streaming chunk size
 
 pub fn default_temp_dir() -> PathBuf {
