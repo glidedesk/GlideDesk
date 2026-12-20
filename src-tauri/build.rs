@@ -27,5 +27,24 @@ fn main() {
         }
     }
 
+    // BS-26 Phase 1: generate Rust protobuf / gRPC stubs from proto/glidedesk.proto
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let proto_root = manifest_dir.join("../proto");
+    let proto_file = proto_root.join("glidedesk.proto");
+    let out_dir = manifest_dir.join("src/proto");
+    std::fs::create_dir_all(&out_dir).expect("failed to create src/proto");
+    if std::env::var_os("PROTOC").is_none() {
+        let brew_protoc = std::path::Path::new("/opt/homebrew/bin/protoc");
+        if brew_protoc.exists() {
+            std::env::set_var("PROTOC", brew_protoc);
+        }
+    }
+    tonic_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .out_dir(&out_dir)
+        .compile_protos(&[&proto_file], &[&proto_root])
+        .expect("tonic-build: failed to compile glidedesk.proto");
+
     tauri_build::build()
 }

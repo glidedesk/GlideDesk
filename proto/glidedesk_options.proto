@@ -1,0 +1,5 @@
+syntax = "proto3";
+package glidedesk_options;
+
+option java_multiple_files = true;
+option java_package = "com.glidedesk.proto";

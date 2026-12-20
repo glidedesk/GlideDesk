@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.protobuf")
 }
 
 android {
@@ -58,6 +59,51 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("com.squareup.okhttp3:okhttp:5.5.0")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0") // Scan QR code (pairing): Google's scanner, no camera permission
+
+    // BS-26 Phase 1: protobuf + gRPC codegen (replaces hand-rolled JSON wire)
+    implementation("io.grpc:grpc-okhttp:1.86.0")
+    implementation("io.grpc:grpc-protobuf-lite:1.86.0")
+    implementation("io.grpc:grpc-kotlin-stub:1.5.0")
+    implementation("com.google.protobuf:protobuf-kotlin-lite:4.37.1")
+    implementation("com.google.protobuf:protobuf-javalite:4.37.1")
+
     // The leaf rules of a multi-device desk (MeshLeafTest): plain JVM tests, no device needed.
     testImplementation("junit:junit:4.13.2")
+}
+
+protobuf {
+    protoc {
+        artifact = "com.google.protobuf:protoc:4.37.1"
+    }
+    plugins {
+        create("grpc") {
+            artifact = "io.grpc:protoc-gen-grpc-java:1.86.0"
+        }
+        create("grpckt") {
+            artifact = "io.grpc:protoc-gen-grpc-kotlin:1.5.0:jdk8@jar"
+        }
+    }
+    generateProtoTasks {
+        all().forEach { task ->
+            val sharedProto = files("../../proto")
+            task.addSourceDirs(sharedProto)
+            task.addIncludeDir(sharedProto)
+            task.builtins {
+                create("java") {
+                    option("lite")
+                }
+                create("kotlin") {
+                    option("lite")
+                }
+            }
+            task.plugins {
+                create("grpc") {
+                    option("lite")
+                }
+                create("grpckt") {
+                    option("lite")
+                }
+            }
+        }
+    }
 }
