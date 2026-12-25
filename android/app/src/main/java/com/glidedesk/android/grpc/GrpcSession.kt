@@ -37,7 +37,11 @@ class GrpcSession(
         val sslFactory = pinnedSslContext(expectedFingerprintHex).socketFactory
         val ch = OkHttpChannelBuilder.forAddress(host, port)
             .sslSocketFactory(sslFactory)
+            // Both directions: a 10 MiB picture is ~13.3 MiB of base64, and fast files stream as
+            // whole chunks too. Only the receive side was limited before, so a send over 4 MiB
+            // (grpc's default) failed with a frame error exactly at the picture size we advertise.
             .maxInboundMessageSize(Proto.MAX_PAYLOAD)
+            .maxOutboundMessageSize(Proto.MAX_PAYLOAD)
             .keepAliveTime(Proto.PING_MS, TimeUnit.MILLISECONDS)
             .keepAliveTimeout(Proto.TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .keepAliveWithoutCalls(true)

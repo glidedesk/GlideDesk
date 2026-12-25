@@ -1763,6 +1763,7 @@ impl MeshServer {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 log::error!("[MeshServer] TCP port {} is already in use", self.port);
+                let _ = self.app.emit("port-conflict", serde_json::json!({ "port": self.port }));
                 return Err(e.into());
             }
             Err(e) => return Err(e.into()),

@@ -1234,6 +1234,44 @@ enum PacketType {
   PKT_REZUME = 54;
   PKT_ERROR = 55;
   PKT_OK = 56;
+  // BS-31: full wire-string parity — every `t` the mesh dispatch understands has a type.
+  PKT_MESH_REFUSED = 57;
+  PKT_KVM_DISPLAYS = 58;
+  PKT_CLIP_REQUEST = 59;
+  PKT_CLIP_IMAGE = 60;
+  PKT_FCLIP_PASTE = 61;
+  PKT_CLIPBOARD_SHARE = 62;
+  PKT_AUDIO_POLICY = 63;
+  PKT_FILES_ACK = 64;
+  PKT_MEDIA_AUDIO = 65;
+  PKT_MEDIA_SCREEN = 66;
+  PKT_PHONE_MEDIA_CTL = 67;
+  PKT_HUB_POLICY = 68;
+  PKT_HUB_SET = 69;
+  PKT_HUB_STATE = 70;
+  PKT_RZ_OFFER = 71;
+  PKT_RZ_TAKE = 72;
+  PKT_GAMEPAD_EVENT = 73;
+  PKT_PROBE = 74;
+  PKT_NOTIF = 75;
+  PKT_NOTIF_REPLY = 76;
+  PKT_CHAT_CONV = 77;
+  PKT_CHAT_WANT = 78;
+  PKT_TERMINAL_KEY = 79;
+  PKT_TERMINAL_OK = 80;
+  PKT_FS_DO = 81;
+  PKT_FS_DONE = 82;
+  PKT_FS_EXPECT = 83;
+  PKT_FS_LIST = 84;
+  PKT_FS_SAVE = 85;
+  PKT_DEV_DO = 86;
+  PKT_WINDOW_HANDOFF_OFFER = 87;
+  PKT_WINDOW_HANDOFF_RETURN = 88;
+  PKT_WIFI = 89;
+  PKT_BEACON = 90;
+  PKT_HOME = 91;
+  PKT_OBS = 92;
+  PKT_PAIR_SYNC = 93;
 }
 
 message Envelope {
@@ -1272,11 +1310,30 @@ message Hello {
   bool fx = 4;
   bool fx_plain = 5;
   string auth_token = 6;
+  // BS-31: the identity and capability fields the mesh `hello` arm reads off the wire.
+  string id = 7;
+  string name = 8;
+  string os = 9;
+  uint32 port = 10;
+  bool mesh = 11;
+  double sw = 12;
+  double sh = 13;
+  string fingerprint = 14;
 }
 message Welcome {
   uint32 version = 1;
   string session_key = 2;
   bool resumed = 3;
+  // BS-31: what the host's welcome arm answers with, so a session proves its role and size.
+  string id = 4;
+  string name = 5;
+  string os = 6;
+  uint32 port = 7;
+  string role = 8;
+  string auth_token = 9;
+  double sw = 10;
+  double sh = 11;
+  string fingerprint = 12;
 }
 message Bye {}
 message Ping { uint64 nonce = 1; }
@@ -1337,6 +1394,15 @@ message ErrorMsg { string code = 1; string message = 2; }
 message OkMsg { bool ok = 1; }
 message MeshStamps { repeated string peers = 1; }
 
+// BS-31: a `mesh.refused` refusal as the mesh dispatch emits it — reason plus the
+// human-readable line the UI shows.
+message MeshRefused { string why = 1; string name = 2; string message = 3; }
+
+// Lossless fallback: the full WireMessage as JSON. Any packet whose fields are not
+// modelled in a typed body above rides this, so the gRPC session round-trips the
+// whole wire vocabulary instead of dropping unknown shapes.
+message RawJson { bytes json = 1; }
+
 // ── Typed payload oneof ──────────────────────────────────────────────────────
 // Every Envelope carries exactly one of these. The `extra` map holds unknown fields.
 
@@ -1392,6 +1458,8 @@ message PacketPayload {
     Ping ping = 48;
     Pong pong = 49;
     FilesAck files_ack = 50;
+    MeshRefused mesh_refused = 51;
+    RawJson raw_json = 52;
   }
 }
 

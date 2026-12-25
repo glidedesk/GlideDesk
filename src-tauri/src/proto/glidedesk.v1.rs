@@ -1829,6 +1829,23 @@ pub struct Hello {
     pub fx_plain: bool,
     #[prost(string, tag = "6")]
     pub auth_token: ::prost::alloc::string::String,
+    /// BS-31: the identity and capability fields the mesh `hello` arm reads off the wire.
+    #[prost(string, tag = "7")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub os: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "10")]
+    pub port: u32,
+    #[prost(bool, tag = "11")]
+    pub mesh: bool,
+    #[prost(double, tag = "12")]
+    pub sw: f64,
+    #[prost(double, tag = "13")]
+    pub sh: f64,
+    #[prost(string, tag = "14")]
+    pub fingerprint: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {
@@ -1838,6 +1855,25 @@ pub struct Welcome {
     pub session_key: ::prost::alloc::string::String,
     #[prost(bool, tag = "3")]
     pub resumed: bool,
+    /// BS-31: what the host's welcome arm answers with, so a session proves its role and size.
+    #[prost(string, tag = "4")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub os: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "7")]
+    pub port: u32,
+    #[prost(string, tag = "8")]
+    pub role: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub auth_token: ::prost::alloc::string::String,
+    #[prost(double, tag = "10")]
+    pub sw: f64,
+    #[prost(double, tag = "11")]
+    pub sh: f64,
+    #[prost(string, tag = "12")]
+    pub fingerprint: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Bye {}
@@ -2185,11 +2221,30 @@ pub struct MeshStamps {
     #[prost(string, repeated, tag = "1")]
     pub peers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// BS-31: a `mesh.refused` refusal as the mesh dispatch emits it — reason plus the
+/// human-readable line the UI shows.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MeshRefused {
+    #[prost(string, tag = "1")]
+    pub why: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+}
+/// Lossless fallback: the full WireMessage as JSON. Any packet whose fields are not
+/// modelled in a typed body above rides this, so the gRPC session round-trips the
+/// whole wire vocabulary instead of dropping unknown shapes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RawJson {
+    #[prost(bytes = "vec", tag = "1")]
+    pub json: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PacketPayload {
     #[prost(
         oneof = "packet_payload::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52"
     )]
     pub body: ::core::option::Option<packet_payload::Body>,
 }
@@ -2297,6 +2352,10 @@ pub mod packet_payload {
         Pong(super::Pong),
         #[prost(message, tag = "50")]
         FilesAck(super::FilesAck),
+        #[prost(message, tag = "51")]
+        MeshRefused(super::MeshRefused),
+        #[prost(message, tag = "52")]
+        RawJson(super::RawJson),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2425,6 +2484,44 @@ pub enum PacketType {
     PktRezume = 54,
     PktError = 55,
     PktOk = 56,
+    /// BS-31: full wire-string parity — every `t` the mesh dispatch understands has a type.
+    PktMeshRefused = 57,
+    PktKvmDisplays = 58,
+    PktClipRequest = 59,
+    PktClipImage = 60,
+    PktFclipPaste = 61,
+    PktClipboardShare = 62,
+    PktAudioPolicy = 63,
+    PktFilesAck = 64,
+    PktMediaAudio = 65,
+    PktMediaScreen = 66,
+    PktPhoneMediaCtl = 67,
+    PktHubPolicy = 68,
+    PktHubSet = 69,
+    PktHubState = 70,
+    PktRzOffer = 71,
+    PktRzTake = 72,
+    PktGamepadEvent = 73,
+    PktProbe = 74,
+    PktNotif = 75,
+    PktNotifReply = 76,
+    PktChatConv = 77,
+    PktChatWant = 78,
+    PktTerminalKey = 79,
+    PktTerminalOk = 80,
+    PktFsDo = 81,
+    PktFsDone = 82,
+    PktFsExpect = 83,
+    PktFsList = 84,
+    PktFsSave = 85,
+    PktDevDo = 86,
+    PktWindowHandoffOffer = 87,
+    PktWindowHandoffReturn = 88,
+    PktWifi = 89,
+    PktBeacon = 90,
+    PktHome = 91,
+    PktObs = 92,
+    PktPairSync = 93,
 }
 impl PacketType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2490,6 +2587,43 @@ impl PacketType {
             Self::PktRezume => "PKT_REZUME",
             Self::PktError => "PKT_ERROR",
             Self::PktOk => "PKT_OK",
+            Self::PktMeshRefused => "PKT_MESH_REFUSED",
+            Self::PktKvmDisplays => "PKT_KVM_DISPLAYS",
+            Self::PktClipRequest => "PKT_CLIP_REQUEST",
+            Self::PktClipImage => "PKT_CLIP_IMAGE",
+            Self::PktFclipPaste => "PKT_FCLIP_PASTE",
+            Self::PktClipboardShare => "PKT_CLIPBOARD_SHARE",
+            Self::PktAudioPolicy => "PKT_AUDIO_POLICY",
+            Self::PktFilesAck => "PKT_FILES_ACK",
+            Self::PktMediaAudio => "PKT_MEDIA_AUDIO",
+            Self::PktMediaScreen => "PKT_MEDIA_SCREEN",
+            Self::PktPhoneMediaCtl => "PKT_PHONE_MEDIA_CTL",
+            Self::PktHubPolicy => "PKT_HUB_POLICY",
+            Self::PktHubSet => "PKT_HUB_SET",
+            Self::PktHubState => "PKT_HUB_STATE",
+            Self::PktRzOffer => "PKT_RZ_OFFER",
+            Self::PktRzTake => "PKT_RZ_TAKE",
+            Self::PktGamepadEvent => "PKT_GAMEPAD_EVENT",
+            Self::PktProbe => "PKT_PROBE",
+            Self::PktNotif => "PKT_NOTIF",
+            Self::PktNotifReply => "PKT_NOTIF_REPLY",
+            Self::PktChatConv => "PKT_CHAT_CONV",
+            Self::PktChatWant => "PKT_CHAT_WANT",
+            Self::PktTerminalKey => "PKT_TERMINAL_KEY",
+            Self::PktTerminalOk => "PKT_TERMINAL_OK",
+            Self::PktFsDo => "PKT_FS_DO",
+            Self::PktFsDone => "PKT_FS_DONE",
+            Self::PktFsExpect => "PKT_FS_EXPECT",
+            Self::PktFsList => "PKT_FS_LIST",
+            Self::PktFsSave => "PKT_FS_SAVE",
+            Self::PktDevDo => "PKT_DEV_DO",
+            Self::PktWindowHandoffOffer => "PKT_WINDOW_HANDOFF_OFFER",
+            Self::PktWindowHandoffReturn => "PKT_WINDOW_HANDOFF_RETURN",
+            Self::PktWifi => "PKT_WIFI",
+            Self::PktBeacon => "PKT_BEACON",
+            Self::PktHome => "PKT_HOME",
+            Self::PktObs => "PKT_OBS",
+            Self::PktPairSync => "PKT_PAIR_SYNC",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2552,6 +2686,43 @@ impl PacketType {
             "PKT_REZUME" => Some(Self::PktRezume),
             "PKT_ERROR" => Some(Self::PktError),
             "PKT_OK" => Some(Self::PktOk),
+            "PKT_MESH_REFUSED" => Some(Self::PktMeshRefused),
+            "PKT_KVM_DISPLAYS" => Some(Self::PktKvmDisplays),
+            "PKT_CLIP_REQUEST" => Some(Self::PktClipRequest),
+            "PKT_CLIP_IMAGE" => Some(Self::PktClipImage),
+            "PKT_FCLIP_PASTE" => Some(Self::PktFclipPaste),
+            "PKT_CLIPBOARD_SHARE" => Some(Self::PktClipboardShare),
+            "PKT_AUDIO_POLICY" => Some(Self::PktAudioPolicy),
+            "PKT_FILES_ACK" => Some(Self::PktFilesAck),
+            "PKT_MEDIA_AUDIO" => Some(Self::PktMediaAudio),
+            "PKT_MEDIA_SCREEN" => Some(Self::PktMediaScreen),
+            "PKT_PHONE_MEDIA_CTL" => Some(Self::PktPhoneMediaCtl),
+            "PKT_HUB_POLICY" => Some(Self::PktHubPolicy),
+            "PKT_HUB_SET" => Some(Self::PktHubSet),
+            "PKT_HUB_STATE" => Some(Self::PktHubState),
+            "PKT_RZ_OFFER" => Some(Self::PktRzOffer),
+            "PKT_RZ_TAKE" => Some(Self::PktRzTake),
+            "PKT_GAMEPAD_EVENT" => Some(Self::PktGamepadEvent),
+            "PKT_PROBE" => Some(Self::PktProbe),
+            "PKT_NOTIF" => Some(Self::PktNotif),
+            "PKT_NOTIF_REPLY" => Some(Self::PktNotifReply),
+            "PKT_CHAT_CONV" => Some(Self::PktChatConv),
+            "PKT_CHAT_WANT" => Some(Self::PktChatWant),
+            "PKT_TERMINAL_KEY" => Some(Self::PktTerminalKey),
+            "PKT_TERMINAL_OK" => Some(Self::PktTerminalOk),
+            "PKT_FS_DO" => Some(Self::PktFsDo),
+            "PKT_FS_DONE" => Some(Self::PktFsDone),
+            "PKT_FS_EXPECT" => Some(Self::PktFsExpect),
+            "PKT_FS_LIST" => Some(Self::PktFsList),
+            "PKT_FS_SAVE" => Some(Self::PktFsSave),
+            "PKT_DEV_DO" => Some(Self::PktDevDo),
+            "PKT_WINDOW_HANDOFF_OFFER" => Some(Self::PktWindowHandoffOffer),
+            "PKT_WINDOW_HANDOFF_RETURN" => Some(Self::PktWindowHandoffReturn),
+            "PKT_WIFI" => Some(Self::PktWifi),
+            "PKT_BEACON" => Some(Self::PktBeacon),
+            "PKT_HOME" => Some(Self::PktHome),
+            "PKT_OBS" => Some(Self::PktObs),
+            "PKT_PAIR_SYNC" => Some(Self::PktPairSync),
             _ => None,
         }
     }

@@ -40,14 +40,26 @@ impl GrpcClient {
     ) -> Result<(Self, tonic::Streaming<Envelope>), String> {
         let decision = tls::decide_client_transport(target_addr, tls_fingerprint, false)?;
 
-        let (host, port) = match decision {
-            ClientTransportDecision::Tls { host, port, .. } => (host, port),
+        let (host, port, expected_fingerprint) = match decision {
+            ClientTransportDecision::Tls { host, port, expected_fingerprint, .. } => {
+                let fingerprint = expected_fingerprint
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| "gRPC TLS requires a pinned certificate fingerprint".to_string())?;
+                (host, port, fingerprint)
+            }
             ClientTransportDecision::Plaintext { .. } => {
                 return Err("plaintext requires WebSocket fallback".into());
             }
         };
 
+        // TLS was selected above; using an http URI silently created a plaintext channel and
+        // bypassed the pinned transport contract. Keep the scheme coupled to the decision.
+        // The custom connector performs the pinned TLS handshake. The inner Endpoint URI is
+        // intentionally HTTP so tonic does not wrap the already-secured stream a second time.
         let uri = format!("http://{}:{}", host, port);
+        // The pin is mandatory before dialing. The custom connector below performs TLS even
+        // though the inner URI is HTTP, avoiding tonic's inability to inject our leaf verifier.
+        let tls_config = std::sync::Arc::new(tls::create_pinned_client_config(&expected_fingerprint));
         let endpoint = Endpoint::from_shared(uri)
             .map_err(|e| format!("invalid gRPC endpoint: {}", e))?
             .tcp_nodelay(true)
@@ -56,10 +68,26 @@ impl GrpcClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15));
 
+        let connector = tower::service_fn(move |uri: http::Uri| {
+            let tls_config = tls_config.clone();
+            async move {
+                let host = uri.host().ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput, "gRPC URI has no host"))?;
+                let port = uri.port_u16().unwrap_or(443);
+                let stream = tokio::net::TcpStream::connect((host, port)).await?;
+                stream.set_nodelay(true)?;
+                let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_|
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
+                let tls_stream = tokio_rustls::TlsConnector::from(tls_config)
+                    .connect(server_name, stream).await
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls_stream))
+            }
+        });
         let channel = endpoint
-            .connect()
+            .connect_with_connector(connector)
             .await
-            .map_err(|e| format!("gRPC dial failed: {}", e))?;
+            .map_err(|e| format!("gRPC pinned TLS dial failed: {}", e))?;
         let mut client = GlideDeskControlClient::new(channel)
             .max_decoding_message_size(grpc_server::MAX_DECODING_MESSAGE_SIZE)
             .max_encoding_message_size(grpc_server::MAX_ENCODING_MESSAGE_SIZE);
@@ -75,6 +103,14 @@ impl GrpcClient {
                 fx: true,
                 fx_plain: false,
                 auth_token: token.map(str::to_string).unwrap_or_default(),
+                id: local_id.clone(),
+                name: local_name.clone(),
+                os: std::env::consts::OS.to_string(),
+                port: 0,
+                mesh: true,
+                sw: 0.0,
+                sh: 0.0,
+                fingerprint: String::new(),
             })),
         };
         let hello_env = Envelope {

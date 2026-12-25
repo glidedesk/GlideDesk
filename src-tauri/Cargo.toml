@@ -1,6 +1,6 @@
 [package]
 name = "glidedesk"
-version = "3.2.0"
+version = "3.3.0"
 description = "GlideDesk — Lightweight, Zero-Latency Multi-Device KVM (Tauri v2 + Rust)"
 authors = ["GlideDesk Contributors"]
 license = "GPL-3.0"
@@ -43,6 +43,9 @@ prost = "0.13"
 prost-types = "0.13"
 bytes = "1"
 tokio-stream = "0.1"
+tower = { version = "0.4", features = ["util"] }
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 thiserror = "1"
 mdns-sd = "0.12"
 # xcap v0.1.1 has compatibility issues with modern rustc; using scrap or image capture natively
