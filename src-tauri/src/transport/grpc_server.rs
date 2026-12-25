@@ -33,10 +33,10 @@ pub use proto_gen::{
     Envelope, ErrorMsg, FileAccept, FileAck, FileCancel, FileChunk, FileEnd, FileOffer, FilePull,
     FileRefuse, FilesBatch, FilesChunk, FilesDone, Gesture, Hello, KeyDown, KeyUp, KeyVk,
     KvmAccept, KvmHome, KvmInput, KvmLayout, KvmLock, KvmNext, KvmRefuse, KvmRelease, KvmTake,
-    MeshHello, MeshRoster, MeshStamps, MouseButton, MouseMove, NotifAction, NotifPolicy, OkMsg,
-    PacketPayload, PacketType, PairCancel, PairConfirm, PairNonce, PairOk, PairReveal, PairStart,
-    Ping, Pong, RezumeAction, ScreenCtl, ScreenFrame, ScreenState, SharedFolder, StreamAck,
-    TerminalRequest, Welcome, Wheel,
+    MeshHello, MeshRefused, MeshRoster, MeshStamps, MouseButton, MouseMove, NotifAction, NotifPolicy,
+    OkMsg, PacketPayload, PacketType, PairCancel, PairConfirm, PairNonce, PairOk, PairReveal,
+    PairStart, Ping, Pong, RawJson, RezumeAction, ScreenCtl, ScreenFrame, ScreenState,
+    SharedFolder, StreamAck, TerminalRequest, Welcome, Wheel,
 };
 
 pub const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
@@ -150,7 +150,14 @@ impl GrpcServer {
 
     async fn run(self: Arc<Self>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let addr: SocketAddr = ([0, 0, 0, 0], self.port).into();
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                log::error!("[GrpcServer] gRPC port {} is already in use: {}", self.port, e);
+                let _ = self.app.emit("port-conflict", serde_json::json!({ "port": self.port }));
+                return Err(e.into());
+            }
+        };
         let tls_cfg = Arc::new(self.tls_identity.server_config_h2()?);
         let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
         let state = self.state.clone();
@@ -422,32 +429,18 @@ impl GlideDeskControl for ControlServiceImpl {
 
         let payload = PacketPayload::decode(first.payload.as_slice())
             .map_err(|e| Status::invalid_argument(format!("invalid hello payload: {}", e)))?;
+        if !matches!(payload.body, Some(proto_gen::packet_payload::Body::Hello(_))) {
+            return Err(Status::unauthenticated("first message must be Hello"));
+        }
 
-        let hello_inner = match payload.body {
-            Some(proto_gen::packet_payload::Body::Hello(h)) => h,
-            _ => return Err(Status::unauthenticated("first message must be Hello")),
-        };
-
-        let token = hello_inner.auth_token;
-        let session_key = hello_inner.session_key;
-        let auth_result = grpc_auth::verify_beam_token(
-            &token,
-            &self.tls_fingerprint,
-            &self.state,
-            &self.pending_pair,
-        );
-
-        let (authenticated, matched_peer_id) = match auth_result {
-            AuthOutcome::Authenticated(pid) => (true, Some(pid)),
-            AuthOutcome::Unauthenticated => (false, None),
-            AuthOutcome::Rejected(reason) => {
-                log::warn!("[GrpcAuth] Hello auth rejected for {}: {}", peer_addr, reason);
-                (false, None)
-            }
-        };
-
-        let peer_id_holder = Arc::new(RwLock::new(matched_peer_id));
-        let authenticated_arc = Arc::new(RwLock::new(authenticated));
+        // Keep the shared mesh handshake as the single source of truth. In particular, do not
+        // manufacture a Welcome here: MeshServer::dispatch_incoming performs token + fingerprint
+        // validation, records the authenticated peer, and emits the same layout/roster sync as the
+        // WebSocket path. The gRPC stream starts default-deny and only that dispatch can promote it.
+        let first_wire = envelope_to_wire(&first, &self.local_id, &self.local_name, &self.tls_fingerprint)
+            .map_err(|e| Status::invalid_argument(format!("invalid hello envelope: {}", e)))?;
+        let peer_id_holder = Arc::new(RwLock::new(None));
+        let authenticated_arc = Arc::new(RwLock::new(false));
         {
             let mut clients = self.active_clients.write();
             clients.insert(
@@ -463,40 +456,22 @@ impl GlideDeskControl for ControlServiceImpl {
             );
         }
 
-        let welcome_payload = PacketPayload {
-            body: Some(proto_gen::packet_payload::Body::Welcome(Welcome {
-                version: 1,
-                session_key,
-                resumed: false,
-            })),
-        };
-        let _ = env_tx
-            .send(Ok(Envelope {
-                r#type: PacketType::PktWelcome.into(),
-                version: 1,
-                id: self.local_id.clone(),
-                target: String::new(),
-                payload: encode_payload(&welcome_payload),
-            }))
-            .await;
-
-        if !authenticated {
-            let err_payload = PacketPayload {
-                body: Some(proto_gen::packet_payload::Body::ErrorMsg(ErrorMsg {
-                    code: "AUTH_REQUIRED".to_string(),
-                    message: "BEAM_AUTH_V1 token required — pair first".to_string(),
-                })),
-            };
-            let _ = env_tx
-                .send(Ok(Envelope {
-                    r#type: PacketType::PktError.into(),
-                    version: 1,
-                    id: self.local_id.clone(),
-                    target: String::new(),
-                    payload: encode_payload(&err_payload),
-                }))
-                .await;
-        }
+        // Process Hello immediately so the shared handshake emits Welcome only after auth and
+        // records the peer before any control packet can be accepted.
+        dispatch_incoming_grpc(
+            &first_wire,
+            peer_addr_sa,
+            &self.app,
+            &self.state,
+            &self.local_id,
+            &self.local_name,
+            &self.tls_fingerprint,
+            &peer_id_holder,
+            &authenticated_arc,
+            &wire_tx,
+            &self.active_clients,
+            &self.pending_pair,
+        ).await;
 
         let app2 = self.app.clone();
         let state2 = self.state.clone();
@@ -530,6 +505,11 @@ impl GlideDeskControl for ControlServiceImpl {
                                 tracker.record_ping();
 
                                 if env.r#type == PacketType::PktPing as i32 {
+                                    // Ping is a liveness signal, not an auth exemption. Do not let an
+                                    // unauthenticated stream use the gRPC shortcut to exercise control.
+                                    if !*authenticated_arc.read() {
+                                        continue;
+                                    }
                                     let pong_payload = PacketPayload {
                                         body: Some(proto_gen::packet_payload::Body::Pong(Pong { nonce: 0 })),
                                     };
@@ -709,6 +689,23 @@ pub fn envelope_to_wire(
     local_name: &str,
     tls_fp: &str,
 ) -> Result<WireMessage, String> {
+    // Lossless fast path: a `RawJson` body carries the whole WireMessage as JSON, so every
+    // wire field (including the flattened `extra`) round-trips without a typed model.
+    let payload = if !env.payload.is_empty() {
+        PacketPayload::decode(env.payload.as_slice()).ok()
+    } else {
+        None
+    };
+    if let Some(ref payload) = payload {
+        if let Some(proto_gen::packet_payload::Body::RawJson(raw)) = &payload.body {
+            if let Ok(wire) = serde_json::from_slice::<WireMessage>(raw.json.as_slice()) {
+                if !wire.t.is_empty() {
+                    return Ok(wire);
+                }
+            }
+        }
+    }
+
     let pkt_type = PacketType::try_from(env.r#type)
         .map_err(|e| format!("unknown packet type: {}", e))?;
 
@@ -723,10 +720,8 @@ pub fn envelope_to_wire(
     wire.os = Some(network::current_os().to_string());
     wire.fingerprint = Some(tls_fp.to_string());
 
-    if !env.payload.is_empty() {
-        if let Ok(payload) = PacketPayload::decode(env.payload.as_slice()) {
-            apply_payload_to_wire(&mut wire, payload);
-        }
+    if let Some(payload) = payload {
+        apply_payload_to_wire(&mut wire, payload);
     }
 
     Ok(wire)
@@ -803,6 +798,44 @@ fn packet_type_to_str(pkt: PacketType) -> &'static str {
         PacketType::PktRezume => "rezume",
         PacketType::PktError => "error",
         PacketType::PktOk => "ok",
+        // BS-31 full-vocabulary parity.
+        PacketType::PktMeshRefused => "mesh.refused",
+        PacketType::PktKvmDisplays => "kvm.displays",
+        PacketType::PktClipRequest => "clip.request",
+        PacketType::PktClipImage => "clip.image",
+        PacketType::PktFclipPaste => "fclip.paste",
+        PacketType::PktClipboardShare => "clipboard.share",
+        PacketType::PktAudioPolicy => "audio.policy",
+        PacketType::PktFilesAck => "files.ack",
+        PacketType::PktMediaAudio => "media.audio",
+        PacketType::PktMediaScreen => "media.screen",
+        PacketType::PktPhoneMediaCtl => "phone.media.ctl",
+        PacketType::PktHubPolicy => "hub.policy",
+        PacketType::PktHubSet => "hub.set",
+        PacketType::PktHubState => "hub.state",
+        PacketType::PktRzOffer => "rz.offer",
+        PacketType::PktRzTake => "rz.take",
+        PacketType::PktGamepadEvent => "gamepad.event",
+        PacketType::PktProbe => "probe",
+        PacketType::PktNotif => "notif",
+        PacketType::PktNotifReply => "notif.reply",
+        PacketType::PktChatConv => "chat.conv",
+        PacketType::PktChatWant => "chat.want",
+        PacketType::PktTerminalKey => "terminal.key",
+        PacketType::PktTerminalOk => "terminal.ok",
+        PacketType::PktFsDo => "fs.do",
+        PacketType::PktFsDone => "fs.done",
+        PacketType::PktFsExpect => "fs.expect",
+        PacketType::PktFsList => "fs.list",
+        PacketType::PktFsSave => "fs.save",
+        PacketType::PktDevDo => "dev.do",
+        PacketType::PktWindowHandoffOffer => "window.handoff.offer",
+        PacketType::PktWindowHandoffReturn => "window.handoff.return",
+        PacketType::PktWifi => "wifi",
+        PacketType::PktBeacon => "beacon",
+        PacketType::PktHome => "home",
+        PacketType::PktObs => "obs",
+        PacketType::PktPairSync => "pair.sync",
     }
 }
 
@@ -864,6 +897,44 @@ fn str_to_packet_type(t: &str) -> PacketType {
         "rezume" => PacketType::PktRezume,
         "error" => PacketType::PktError,
         "ok" => PacketType::PktOk,
+        // BS-31 full-vocabulary parity.
+        "mesh.refused" => PacketType::PktMeshRefused,
+        "kvm.displays" => PacketType::PktKvmDisplays,
+        "clip.request" => PacketType::PktClipRequest,
+        "clip.image" => PacketType::PktClipImage,
+        "fclip.paste" => PacketType::PktFclipPaste,
+        "clipboard.share" => PacketType::PktClipboardShare,
+        "audio.policy" => PacketType::PktAudioPolicy,
+        "files.ack" => PacketType::PktFilesAck,
+        "media.audio" => PacketType::PktMediaAudio,
+        "media.screen" => PacketType::PktMediaScreen,
+        "phone.media.ctl" => PacketType::PktPhoneMediaCtl,
+        "hub.policy" => PacketType::PktHubPolicy,
+        "hub.set" => PacketType::PktHubSet,
+        "hub.state" => PacketType::PktHubState,
+        "rz.offer" => PacketType::PktRzOffer,
+        "rz.take" => PacketType::PktRzTake,
+        "gamepad.event" => PacketType::PktGamepadEvent,
+        "probe" => PacketType::PktProbe,
+        "notif" => PacketType::PktNotif,
+        "notif.reply" => PacketType::PktNotifReply,
+        "chat.conv" => PacketType::PktChatConv,
+        "chat.want" => PacketType::PktChatWant,
+        "terminal.key" => PacketType::PktTerminalKey,
+        "terminal.ok" => PacketType::PktTerminalOk,
+        "fs.do" => PacketType::PktFsDo,
+        "fs.done" => PacketType::PktFsDone,
+        "fs.expect" => PacketType::PktFsExpect,
+        "fs.list" => PacketType::PktFsList,
+        "fs.save" => PacketType::PktFsSave,
+        "dev.do" => PacketType::PktDevDo,
+        "window.handoff.offer" => PacketType::PktWindowHandoffOffer,
+        "window.handoff.return" => PacketType::PktWindowHandoffReturn,
+        "wifi" => PacketType::PktWifi,
+        "beacon" => PacketType::PktBeacon,
+        "home" => PacketType::PktHome,
+        "obs" => PacketType::PktObs,
+        "pair.sync" => PacketType::PktPairSync,
         _ => PacketType::PktUnspecified,
     }
 }
@@ -873,10 +944,32 @@ fn apply_payload_to_wire(wire: &mut WireMessage, payload: PacketPayload) {
     let Some(body) = payload.body else { return };
     match body {
         Body::Hello(h) => {
+            wire.t = "hello".to_string();
+            wire.v = Some(h.version);
             wire.token = Some(h.auth_token);
             wire.fx = if h.fx { Some(1) } else { None };
+            if !h.id.is_empty() { wire.id = Some(h.id); }
+            wire.name = (!h.name.is_empty()).then_some(h.name);
+            wire.os = (!h.os.is_empty()).then_some(h.os);
+            wire.port = u16::try_from(h.port).ok().filter(|p| *p != 0);
+            wire.mesh = Some(h.mesh);
+            wire.sw = (h.sw > 0.0).then_some(h.sw);
+            wire.sh = (h.sh > 0.0).then_some(h.sh);
+            wire.fingerprint = (!h.fingerprint.is_empty()).then_some(h.fingerprint);
         }
-        Body::Welcome(_) => {}
+        Body::Welcome(w) => {
+            wire.t = "welcome".to_string();
+            wire.v = Some(w.version);
+            if !w.id.is_empty() { wire.id = Some(w.id); }
+            wire.name = (!w.name.is_empty()).then_some(w.name);
+            wire.os = (!w.os.is_empty()).then_some(w.os);
+            wire.port = u16::try_from(w.port).ok().filter(|p| *p != 0);
+            wire.role = (!w.role.is_empty()).then_some(w.role);
+            wire.token = (!w.auth_token.is_empty()).then_some(w.auth_token);
+            wire.sw = (w.sw > 0.0).then_some(w.sw);
+            wire.sh = (w.sh > 0.0).then_some(w.sh);
+            wire.fingerprint = (!w.fingerprint.is_empty()).then_some(w.fingerprint);
+        }
         Body::Bye(_) => wire.t = "bye".to_string(),
         Body::Ping(_) => wire.t = "ping".to_string(),
         Body::Pong(_) => wire.t = "pong".to_string(),
@@ -1113,6 +1206,16 @@ fn apply_payload_to_wire(wire: &mut WireMessage, payload: PacketPayload) {
             wire.t = "mesh.stamps".to_string();
             wire.d = Some(s.peers);
         }
+        Body::MeshRefused(m) => {
+            wire.t = "mesh.refused".to_string();
+            wire.why = Some(m.why);
+            wire.name = Some(m.name);
+            wire.message = Some(m.message);
+        }
+        Body::RawJson(_) => {
+            // Inbound RawJson is unwrapped by `envelope_to_wire` before we get here;
+            // nothing to merge on the typed wire.
+        }
         _ => {}
     }
 }
@@ -1126,12 +1229,29 @@ fn wire_to_payload(wire: &WireMessage) -> PacketPayload {
             resume: false,
             fx: wire.fx.unwrap_or(0) > 0,
             fx_plain: false,
-            auth_token: match &wire.token { Some(t) => t.clone(), None => String::new() },
+            auth_token: match &wire.token { Some(value) => value.to_owned(), None => String::new() },
+            id: wire.id.clone().unwrap_or_default(),
+            name: wire.name.clone().unwrap_or_default(),
+            os: wire.os.clone().unwrap_or_default(),
+            port: wire.port.unwrap_or_default().into(),
+            mesh: wire.mesh.unwrap_or(false),
+            sw: wire.sw.unwrap_or_default(),
+            sh: wire.sh.unwrap_or_default(),
+            fingerprint: wire.fingerprint.clone().unwrap_or_default(),
         }),
         "welcome" => Body::Welcome(Welcome {
             version: wire.v.unwrap_or(1),
             session_key: String::new(),
             resumed: false,
+            id: wire.id.clone().unwrap_or_default(),
+            name: wire.name.clone().unwrap_or_default(),
+            os: wire.os.clone().unwrap_or_default(),
+            port: wire.port.unwrap_or_default().into(),
+            role: wire.role.clone().unwrap_or_default(),
+            auth_token: match &wire.token { Some(value) => value.to_owned(), None => String::new() },
+            sw: wire.sw.unwrap_or_default(),
+            sh: wire.sh.unwrap_or_default(),
+            fingerprint: wire.fingerprint.clone().unwrap_or_default(),
         }),
         "bye" => Body::Bye(Bye {}),
         "ping" => Body::Ping(Ping { nonce: 0 }),
@@ -1200,6 +1320,11 @@ fn wire_to_payload(wire: &WireMessage) -> PacketPayload {
             peers: wire.peers.clone().unwrap_or_default(),
             members: vec![],
         }),
+        "mesh.refused" => Body::MeshRefused(MeshRefused {
+            why: wire.why.clone().unwrap_or_default(),
+            name: wire.name.clone().unwrap_or_default(),
+            message: wire.message.clone().unwrap_or_default(),
+        }),
         "clip" => Body::ClipSet(ClipSet {
             text: wire.text.clone().unwrap_or_default(),
             timestamp: wire.ts.unwrap_or(0),
@@ -1211,10 +1336,13 @@ fn wire_to_payload(wire: &WireMessage) -> PacketPayload {
             mode: wire.mode.clone().unwrap_or_default(),
             remote: wire.remote.unwrap_or(false),
         }),
-        _ => Body::ErrorMsg(ErrorMsg {
-            code: "UNKNOWN".to_string(),
-            message: format!("unhandled packet type: {}", wire.t),
-        }),
+        // Lossless fallback: the whole WireMessage as JSON. Every wire type the mesh
+        // dispatch understands — not just the ones modelled as a typed body — reaches
+        // the other side byte-for-byte instead of degrading to an "UNKNOWN" error.
+        _ => {
+            let json = serde_json::to_vec(wire).unwrap_or_else(|_| b"{}".to_vec());
+            Body::RawJson(RawJson { json })
+        }
     };
 
     PacketPayload { body: Some(body) }
@@ -1254,6 +1382,21 @@ mod tests {
         assert_eq!(dec_c.t, "clip");
         assert_eq!(dec_c.text.as_deref(), Some("hello grpc"));
         assert_eq!(dec_c.ts, Some(42));
+    }
+
+    #[test]
+    fn unknown_packet_round_trips_all_wire_metadata() {
+        let mut packet = WireMessage::new("future.packet");
+        packet.id = Some("peer-7".into());
+        packet.batch = Some("batch-9".into());
+        packet.path = Some("/tmp/file".into());
+        packet.extra.insert("futureField".into(), serde_json::json!({"nested": true}));
+        let env = wire_to_envelope(&packet, "local-1").expect("encode future packet");
+        let decoded = envelope_to_wire(&env, "local-1", "Local", "AA:BB").expect("decode future packet");
+        assert_eq!(decoded.t, packet.t);
+        assert_eq!(decoded.batch, packet.batch);
+        assert_eq!(decoded.path, packet.path);
+        assert_eq!(decoded.extra.get("futureField"), packet.extra.get("futureField"));
     }
 
     // BS-27 exit criteria: unauthenticated packets are rejected before dispatch.
