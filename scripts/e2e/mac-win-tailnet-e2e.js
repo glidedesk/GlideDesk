@@ -289,8 +289,10 @@ function render(p){document.getElementById('steps').innerHTML=p.steps.map(s=>
  '<div class="row '+s.status+'"><div class="badge">'+s.status+'</div><div>'+s.name+'<div class="detail">'+(s.detail||'')+'</div></div></div>').join('');
  document.getElementById('soakrow').style.display=p.soak?'block':'none';
  document.getElementById('clock').textContent=new Date().toLocaleTimeString();}
-fetch('/progress').then(r=>r.json()).then(render).catch(()=>{});
-setInterval(()=>fetch('/progress').then(r=>r.json()).then(render).catch(()=>{}),700);
+let failed=0;
+function poll(){fetch('/progress').then(r=>r.json()).then(render).catch(()=>{if(++failed>3)location.reload();});}
+poll();
+setInterval(poll,700);
 </script>`;
   dashServer = http.createServer((req, res) => {
     if (req.url === '/progress') {
