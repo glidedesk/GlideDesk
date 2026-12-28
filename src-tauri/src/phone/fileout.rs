@@ -964,11 +964,13 @@ mod tests {
             ..Default::default()
         });
         // Let the spawned pump run to the end of this single-threaded runtime.
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
+        // The spawned pump hops to the blocking pool on every `tokio::fs` read, so a
+        // yield-only loop can starve it on a loaded runner; bound by wall clock instead.
+        for _ in 0..500 {
             if wire.find("file.end").is_some() {
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let chunks: Vec<WireMessage> = wire
             .pkts
@@ -1018,11 +1020,13 @@ mod tests {
             id: offers[1].id.clone(),
             ..Default::default()
         });
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
+        // The spawned pump hops to the blocking pool on every `tokio::fs` read, so a
+        // yield-only loop can starve it on a loaded runner; bound by wall clock instead.
+        for _ in 0..500 {
             if wire.find("file.end").is_some() {
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         assert!(
             wire.find("file.end").is_some(),
@@ -1179,11 +1183,13 @@ mod tests {
             id: Some(id.clone()),
             ..Default::default()
         });
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
+        // The spawned pump hops to the blocking pool on every `tokio::fs` read, so a
+        // yield-only loop can starve it on a loaded runner; bound by wall clock instead.
+        for _ in 0..500 {
             if wire.find("file.end").is_some() {
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         assert!(out.handle(&WireMessage {
             t: "file.done".to_string(),

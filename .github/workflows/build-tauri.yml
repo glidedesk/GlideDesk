@@ -93,10 +93,13 @@ jobs:
         run: |
           # Chocolatey's `protobuf` package was removed from the community feed;
           # pull the official protoc binary instead.
+          # The official zip nests the binary under bin\ and the compiler under include\, so
+          # the whole folder tree goes on GITHUB_PATH and `protoc` is resolved from bin\.
           Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-win64.zip' -OutFile protoc.zip
           Expand-Archive -Path protoc.zip -DestinationPath .\protoc-bin
-          Add-Content -Path $env:GITHUB_PATH -Value "$pwd\protoc-bin"
-          .\protoc-bin\protoc.exe --version
+          Add-Content -Path $env:GITHUB_PATH -Value "$pwd\protoc-bin\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value "$pwd\protoc-bin\include"
+          .\protoc-bin\bin\protoc.exe --version
 
       - name: Install protoc (macOS)
         if: matrix.platform == 'macos-latest'
