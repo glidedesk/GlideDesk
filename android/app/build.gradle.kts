@@ -63,6 +63,9 @@ dependencies {
     // BS-26 Phase 1: protobuf + gRPC codegen (replaces hand-rolled JSON wire)
     implementation("io.grpc:grpc-okhttp:1.86.0")
     implementation("io.grpc:grpc-protobuf-lite:1.86.0")
+    // The generated Java service stubs reference io.grpc.stub.ClientCalls / BlockingClientCall,
+    // which grpc-protobuf-lite does not pull transitively (the full grpc-protobuf would).
+    implementation("io.grpc:grpc-stub:1.86.0")
     implementation("io.grpc:grpc-kotlin-stub:1.5.0")
     implementation("com.google.protobuf:protobuf-kotlin-lite:4.37.1")
     implementation("com.google.protobuf:protobuf-javalite:4.37.1")
