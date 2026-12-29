@@ -29,14 +29,14 @@
 
 ---
 
-## 🚀 What's New in v3.3.0-beta.1
+## 🚀 What's New in v3.3.0
 
-GlideDesk `v3.3.0-beta.1` introduces the **gRPC + HTTP/2 + TLS 1.3** transport layer and expands mobile continuity:
+GlideDesk `v3.3.0` introduces the **gRPC + HTTP/2 + TLS 1.3** transport layer and expands mobile continuity:
 
 - **gRPC + HTTP/2 + TLS 1.3 Transport (`port 47802`)** — replaces the legacy WebSocket control/data channel with multiplexed `tonic` gRPC services (`GlideDeskControl`, `FileTransfer`, `ScreenStream`, `AudioStream`), Protobuf (`glidedesk.v1`) payloads, SHA-256 certificate pinning, and default-deny authentication (`PKT_HELLO` + `PKT_MESH_REFUSED`).
 - **Android Companion gRPC (`grpc-okhttp`)** — migrated Android `Link.kt` / `GrpcSession.kt` to `grpc-okhttp` with shared `glidedesk.proto` codegen.
 - **iPhone Continuity (AirPlay + WDA)** — adds AirPlay mirroring and WebDriverAgent (WDA) iPhone control modules.
-- **Live gRPC & Cross-OS Verification** — adds `scripts/e2e/cross-os-matrix.js` (live TLS gRPC stream tests + 10-pair OS feature matrix) and `scripts/e2e/mac-loopback-real.js` (authenticated macOS loopback).
+- **Live gRPC & Cross-OS Verification** — adds `scripts/e2e/cross-os-matrix.js` (live TLS gRPC stream tests + 10-pair OS feature matrix), `scripts/e2e/mac-loopback-real.js` (authenticated macOS loopback), and `scripts/e2e/mac-win-tailnet-e2e.js` / `scripts/e2e/mac-win-fullproof.js` — a live Mac ⇄ Windows two-way proof over a Tailscale tailnet: real apps mutually authenticated, KVM takeover, clipboard and file transfer in **both directions** (SHA-256 verified on disk on each side), screen streaming, and a 10-minute authenticated gRPC soak (7/7, run 2026-12-28).
 
 ### Previous Release (v3.2.0)
 
