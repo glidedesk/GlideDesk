@@ -7,6 +7,8 @@
 <p align="center">
   <b>Lightweight, Zero-Latency Software KVM & Multi-Device Workspace Bridge</b><br>
   Share one mouse, keyboard, and clipboard across Mac, Windows, and Linux.<br>
+  <b>No client/server. No encryption setup. No monitor arrangement.</b><br>
+  Install on both machines, pair, done - and your iPhone's messages, notifications and files work on your desktop too, with no Mac and no third-party relay.<br>
   <b>15x Lower RAM. Zero-GC Latency. Instant Screen Transitions.</b>
 </p>
 
@@ -71,6 +73,26 @@ flowchart LR
     Win <===>|"Real-Time Clipboard & Input Hopping"| Linux
     Mac <===>|"UDP LAN Discovery (Port 47801)"| Linux
 ```
+
+### Why not the other tools?
+
+The recurring complaint in every keyboard/mouse-sharing thread is the same one - client/server config, hard-to-set-up encryption, clunky monitor arrangement. GlideDesk's pairing model removes that whole class of setup: install on both machines, pair, and the pointer just keeps going past the edge of the screen.
+
+| | Synergy / Barrier | InputWeave / ZeroG | Jump Desktop | Parsec | LocalSend | **GlideDesk** |
+|---|---|---|---|---|---|---|
+| One keyboard & mouse across Mac / Windows / Linux | ✓ | ✓ | ✓ | - (remote control) | - | **✓** |
+| Setup: run + pair, no client/server | ✗ (client/server, TLS, monitor layout) | ✓ | per-machine license | account + install | run + share | **✓ simplest** |
+| Your iPhone's iMessage, SMS, notifications & calls on the desktop (no Mac, no third-party relay) | ✗ | ✗ | ✗ | ✗ | ✗ | **✓** (via the open-source `tetherd` bridge) |
+| Screen + audio both directions | ✗ | ✗ | paid tiers | game-focused | ✗ | **✓** |
+| Files + clipboard across machines | partial | ✗ | paid | ✗ | files only | **✓ both directions** |
+| Free, open source (GPL-3.0), no account | partial | ✓ | ✗ | ✗ | ✓ | **✓** |
+
+Nothing about this is hand-waving. The cross-OS claims in the table are backed by a recorded, two-way Mac ⇄ Windows run over a Tailscale tailnet - real apps on both ends, mutually authenticated, KVM takeover, clipboard and files verified SHA-256 on disk on each side, screen streaming, and a 10-minute authenticated gRPC soak:
+
+- Full proof (7/7) recorded: <https://jam.dev/c/77a9523f-befb-4b3b-83db-8a50feaa1898>
+- Reproduce it yourself: `scripts/e2e/mac-win-fullproof.js` and `scripts/e2e/cross-os-matrix.js`
+
+> Note: the iPhone-bridge features require the separately installed, open-source `tetherd` daemon ([zackb/tether](https://github.com/zackb/tether)); everything else in the table works with the app alone.
 
 ---
 
