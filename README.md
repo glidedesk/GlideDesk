@@ -5,11 +5,10 @@
 <h1 align="center"><a href="https://github.com/glidedesk/GlideDesk">GlideDesk</a></h1>
 
 <p align="center">
-  <b>Lightweight, Zero-Latency Software KVM & Multi-Device Workspace Bridge</b><br>
-  Share one mouse, keyboard, and clipboard across Mac, Windows, and Linux.<br>
-  <b>No client/server. No encryption setup. No monitor arrangement.</b><br>
-  Install on both machines, pair, done - and your iPhone's messages, notifications and files work on your desktop too, with no Mac and no third-party relay.<br>
-  <b>15x Lower RAM. Zero-GC Latency. Instant Screen Transitions.</b>
+  <b>Your iPhone's messages, calls, notifications and files - on Windows or Linux. No Mac. No relay.</b><br>
+  The desktop side of Apple's Continuity, for people who don't run a Mac.<br>
+  <b>No account. No third-party relay in someone's closet. Open source (GPL-3.0).</b><br>
+  <b>15x Lower RAM. Zero-GC Latency.</b>
 </p>
 
 <p align="center">
@@ -56,9 +55,7 @@ See the full [CHANGELOG](CHANGELOG.md) for details.
 
 ## ⚡ What is GlideDesk?
 
-**GlideDesk** is a modern, high-performance software KVM switch built from the ground up on **Tauri v2 and asynchronous Rust**.
-
-Move your mouse effortlessly past the edge of your monitor to seamlessly control your other Mac, Windows PC, Linux workstation, or Android device with zero physical cables, zero hardware switches, and zero lag.
+**GlideDesk** puts the desktop side of Apple's Continuity on Windows and Linux: your iPhone's iMessage/SMS, notifications, calls, camera and files, on your desktop - **no Mac, no third-party relay, no account**. It is built on **Tauri v2 and asynchronous Rust**, and it is also a full multi-device workspace: one keyboard, mouse and clipboard across Mac, Windows and Linux, with screen and audio both directions, up to three machines.
 
 ```mermaid
 flowchart LR
@@ -76,16 +73,18 @@ flowchart LR
 
 ### Why not the other tools?
 
-The recurring complaint in every keyboard/mouse-sharing thread is the same one - client/server config, hard-to-set-up encryption, clunky monitor arrangement. GlideDesk's pairing model removes that whole class of setup: install on both machines, pair, and the pointer just keeps going past the edge of the screen.
+The honest answer, in one table. The rows that matter most to most people are at the top.
 
-| | Synergy / Barrier | InputWeave / ZeroG | Jump Desktop | Parsec | LocalSend | **GlideDesk** |
-|---|---|---|---|---|---|---|
-| One keyboard & mouse across Mac / Windows / Linux | ✓ | ✓ | ✓ | - (remote control) | - | **✓** |
-| Setup: run + pair, no client/server | ✗ (client/server, TLS, monitor layout) | ✓ | per-machine license | account + install | run + share | **✓ simplest** |
-| Your iPhone's iMessage, SMS, notifications & calls on the desktop (no Mac, no third-party relay) | ✗ | ✗ | ✗ | ✗ | ✗ | **✓** (via the open-source `tetherd` bridge) |
-| Screen + audio both directions | ✗ | ✗ | paid tiers | game-focused | ✗ | **✓** |
-| Files + clipboard across machines | partial | ✗ | paid | ✗ | files only | **✓ both directions** |
-| Free, open source (GPL-3.0), no account | partial | ✓ | ✗ | ✗ | ✓ | **✓** |
+| | Jump Desktop | Parsec / TeamViewer | InputWeave / ZeroG (free KVM tools) | **GlideDesk** |
+|---|---|---|---|---|
+| Your iPhone's iMessage, SMS, notifications & calls on the desktop | ✗ | ✗ | ✗ | **✓ (via the open-source `tetherd` bridge)** |
+| No Mac anywhere, no third-party relay in someone's closet, no account | needs macOS/iOS license | account + relay | ✓ (no phone involved) | **✓** |
+| Free, open source (GPL-3.0) | ✗ (paid) | ✗ (paid) | ✓ | **✓** |
+| One keyboard & mouse across Mac / Windows / Linux (the classic KVM) | ✓ | ✓ (remote-control) | ✓ | **✓** |
+| Screen + audio, both directions | paid tiers | game-focused | ✗ | **✓** |
+| Files + clipboard across machines | partial | ✗ | ✗ | **✓ both directions** |
+
+The classic KVM half is the *commodity* everyone ships for free; the iPhone-bridge half is what is hard to get - and it stays in the app at no extra cost. The pointer/keyboard sharing is still fully there (Cursor and Keyboard tabs), for desks that use it.
 
 Nothing about this is hand-waving. The cross-OS claims in the table are backed by a recorded, two-way Mac ⇄ Windows run over a Tailscale tailnet - real apps on both ends, mutually authenticated, KVM takeover, clipboard and files verified SHA-256 on disk on each side, screen streaming, and a 10-minute authenticated gRPC soak:
 
@@ -203,6 +202,8 @@ Pair by scanning the QR code shown under **GlideDesk on your computer → Pair w
 ---
 
 ## ✨ Features
+
+The headline half is the **iPhone bridge** - iMessage/SMS, notifications, calls, camera and files on your desktop, with no Mac and no relay (the open-source `tetherd` daemon; see [Installation](#-installation--setup)). Everything below is the multi-device workspace it rides on: one keyboard, mouse, screen, audio and clipboard across Mac / Windows / Linux.
 
 - **Single-Window Edge Handoff (Move Any App to Another PC)**:
   - Drag any window's titlebar across your screen edge while holding `Ctrl` (Windows/Linux) or `Cmd` (macOS) to move just that application to your adjacent computer.
